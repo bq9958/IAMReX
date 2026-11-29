@@ -9,6 +9,7 @@
 #include <AMReX_MultiFabUtil.H>
 
 #include <AMReX_RealVect.H>
+#include <map>
 #include "Collision.H"
 
 using namespace amrex;
@@ -403,6 +404,7 @@ public:
      * @param RKPM_file File containing RKPM data
      */
     void ResolveWithRPKM(std::string RKPM_file);
+    void DistributeFixedRKPMStencils();
 
     /**
      * Get starting index of Lagrangian markers for a particle.
@@ -476,12 +478,10 @@ public:
 
     Vector<size_t> NumOfMarker;
 
-    std::map<int, Vector<MAP_INFO>> RKPM_MAP;
-
-    /// GPU-friendly flattened RKPM stencil data: d_rkpm_flat[id * RKPM_STENCIL_SIZE + cell_index]
     static constexpr int RKPM_STENCIL_SIZE = 27;
     Gpu::DeviceVector<MAP_INFO> d_rkpm_flat;
     Gpu::HostVector<MAP_INFO> h_rkpm_flat;
+    std::map<std::pair<int, int>, std::size_t> rkpm_tile_offsets;
 
     int max_largrangian_num = 0;
 
@@ -495,6 +495,7 @@ public:
     Real ib_time{0.0};
     // read write
     bool do_RKPM{false};
+    bool fixed_rkpm{false};
     bool m_mpmd_exchange_done{false};
 };
 

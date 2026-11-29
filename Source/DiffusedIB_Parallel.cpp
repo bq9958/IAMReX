@@ -23,6 +23,8 @@
 #include <sstream>
 #include <limits>
 #include <iomanip>
+#include <numeric>
+#include <type_traits>
 namespace fs = std::filesystem;
 
 #define GHOST_CELLS 2
@@ -249,7 +251,6 @@ Box particle_index_box (const RealVect& loc, Real R)
 
 void nodal_phi_to_pvf(MultiFab& pvf, const MultiFab& phi_nodal)
 {
-    BL_PROFILE("DiffusedIB::nodal_phi_to_pvf");
     // Print() << "In the nodal_phi_to_pvf\n";
 
     pvf.setVal(0.0);
@@ -294,7 +295,6 @@ void nodal_phi_to_pvf(MultiFab& pvf, const MultiFab& phi_nodal)
 // approximation that is deliberately left unnormalised). Any other value aborts.
 void calculate_phi_nodal(MultiFab& phi_nodal, kernel& current_kernel)
 {
-    BL_PROFILE("DiffusedIB::calculate_phi_nodal");
     phi_nodal.setVal(0.0);
 
     const auto q = current_kernel.orientation;
@@ -520,8 +520,6 @@ void mParticle::InteractWithEuler(MultiFab &EulerVel,
                                   MultiFab &EulerForce,
                                   Real dt)
 {
-    BL_PROFILE("mParticle::InteractWithEuler");
-    BL_PROFILE_VAR("mParticle::InteractWithEuler()", mParticle_InteractWithEuler);
     if (verbose) Print() << "[Particle] mParticle::InteractWithEuler\n";
     // clear time , start record
     spend_time = 0;
@@ -540,11 +538,11 @@ void mParticle::InteractWithEuler(MultiFab &EulerVel,
     //for 1 -> Ns是
     int loop = ParticleProperties::loop_ns;
 
-    // Sync kernel data to device memory for GPU ParallelFor
-    syncKernelsToDevice();
-    // update marker position (support only one particle for now)
-    UpdateRKPMMarkerPositions();
-    RefreshRKPMWeights();
+    if (!fixed_rkpm) {
+        syncKernelsToDevice();
+        UpdateRKPMMarkerPositions();
+        RefreshRKPMWeights();
+    }
 
     BL_ASSERT(loop > 0);
     while(loop > 0){
@@ -563,7 +561,6 @@ void mParticle::InteractWithEuler(MultiFab &EulerVel,
         VelocityCorrection(EulerVel, EulerForce, dt);
         loop--;
     }
-    BL_PROFILE_VAR_STOP(mParticle_InteractWithEuler);
     spend_time += ParallelDescriptor::second() - InteractWithEulerStart;
 }
 
@@ -669,10 +666,16 @@ void mParticle::InitParticles(const Vector<Real>& x,
         "Prescribed fins do not support RKPM markers");
 
     if (ParticleProperties::RKPM != 0) {
-        // RKPM only one particle
         do_RKPM = true;
+        fixed_rkpm = x.size() > 1;
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!fixed_rkpm || !amrex::MPMD::Initialized(),
+                                       "Fixed multi-sphere RKPM uses file weights.");
         ResolveLagrangianMarker("rkpm_mappings.id");
-        ResolveWithRPKM("rkpm_mappings.lag");
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(NumOfMarker.size() == x.size(),
+                                       "Expected one RKPM marker group per particle.");
+        if (!fixed_rkpm) {
+            ResolveWithRPKM("rkpm_mappings.lag");
+        }
     }
 
     //all the particles have different radius
@@ -829,15 +832,20 @@ void mParticle::InitParticles(const Vector<Real>& x,
                                         << "), Radius: " << mKernel.radius << ", Radius2: " << mKernel.radius2 << ", Radius3: " << mKernel.radius3 << ", Ml: " << Ml << ", dv: " << dv << ", Rho: " << mKernel.rho << "\n";
         }else {
             mKernel.ml = NumOfLagrangianMarker(index);
-            mKernel.dv = RKPM_MAP.at(index)[0].eps;
+            if (fixed_rkpm) {
+                AMREX_ALWAYS_ASSERT_WITH_MESSAGE(
+                    mKernel.geometry_type == 1 &&
+                    mKernel.TL == IntVect(0) && mKernel.RL == IntVect(0) &&
+                    mKernel.velocity == RealVect{0.0} && mKernel.omega == RealVect{0.0},
+                    "Multi-particle RKPM requires fixed spheres with zero velocity and angular velocity.");
+            } else {
+                mKernel.dv = h_rkpm_flat.front().eps;
+            }
         }
 
         particle_kernels.emplace_back(mKernel);
     }
-    if (do_RKPM) {    // one particle version 
-        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!LargrangianMarker.empty(), "Empty LargrangianMarker");
-        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(particle_kernels.size() == 1, "RKPM translation currently supports exactly one particle.");
-        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(LargrangianMarker.size() == particle_kernels[0].ml, "inconsistent marker number");
+    if (do_RKPM && !fixed_rkpm) {
         RealVect center = particle_kernels[0].location;
         rkpm_reference_offsets.resize(LargrangianMarker.size());
         GpuArray<Real, 4> q = particle_kernels[0].orientation;
@@ -861,8 +869,7 @@ void mParticle::InitParticles(const Vector<Real>& x,
 
 void mParticle::UpdateRKPMMarkerPositions()
 {
-    if (!do_RKPM) return;
-    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(particle_kernels.size() == 1, "RKPM translation currently supports exactly one particle.");
+    if (!do_RKPM || fixed_rkpm) return;
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(LargrangianMarker.size() == rkpm_reference_offsets.size(), "Marker position vector length should be equal to offset vector");
     RealVect center = particle_kernels[0].location;
     const auto q = particle_kernels[0].orientation;
@@ -965,7 +972,6 @@ void mParticle::syncKernelsToDevice ()
 }
 
 void mParticle::UpdateLagrangianMarker() {
-    BL_PROFILE("mParticle::UpdateLagrangianMarker");
     if (verbose) Print() << "\tmParticle::UpdateLagrangianMarker\n";
     // update lagrangian marker attributions
     for (mParIter pti(*mContainer, LOCAL_LEVEL); pti.isValid(); ++pti) {
@@ -987,6 +993,7 @@ void mParticle::UpdateLagrangianMarker() {
 
         const auto *const ps = d_kernels.data();
         const bool do_RKPM_l = do_RKPM;
+        const bool update_positions = !fixed_rkpm;
         const auto *const marker_ps = d_rkpm_marker_positions.data();
 
         ParallelFor(np,
@@ -1013,7 +1020,7 @@ void mParticle::UpdateLagrangianMarker() {
                         particles[i].pos(2) = location[2] + radius * std::cos(thetaK[ia]);
                     }
                 }
-                else {
+                else if (update_positions) {
                     const auto m_id = particles[i].id();
                     const auto g = m_id - 1;    // global index of the marker
                     particles[i].pos(0) = marker_ps[g][0];
@@ -1035,7 +1042,7 @@ void mParticle::UpdateLagrangianMarker() {
     // https://amrex-codes.github.io/amrex/docs_html/Particle.html#redistribute
     // Rigid markers need redistribution when a centre moves. Prescribed fins
     // also need it as their surfaces deform around a fixed origin.
-    if (MarkersNeedRedistribute()) {
+    if (!fixed_rkpm && MarkersNeedRedistribute()) {
         mContainer->Redistribute();
     }
 
@@ -1155,7 +1162,6 @@ void VelocityInterpolationRKPM_cir(
 void mParticle::VelocityInterpolation(MultiFab &EulerVel,
                                       int type)//
 {
-    BL_PROFILE("mParticle::VelocityInterpolation");
     if (verbose) Print() << "\tmParticle::VelocityInterpolation\n";
 
     //Print() << "euler_finest_level " << euler_finest_level << std::endl;
@@ -1184,11 +1190,13 @@ void mParticle::VelocityInterpolation(MultiFab &EulerVel,
         const auto& E = EulerVel.array(pti);
 
         if (do_RKPM) {
-            const MAP_INFO* rkpm_ptr = d_rkpm_flat.data();
             constexpr int STENCIL = mParticle::RKPM_STENCIL_SIZE;
+            const bool local_stencil = fixed_rkpm;
+            const auto tile_offset = local_stencil ? rkpm_tile_offsets.at(pti.GetPairIndex()) : 0;
+            const MAP_INFO* rkpm_ptr = d_rkpm_flat.data() + tile_offset * STENCIL;
             ParallelFor(np,
                 [=] AMREX_GPU_DEVICE (const int i) {
-                const auto id = p_ptr[i].id() - 1;
+                const Long id = local_stencil ? i : static_cast<Long>(p_ptr[i].id()) - 1;
                 VelocityInterpolationRKPM_cir(p_ptr[i], Up[i], Vp[i], Wp[i],
                                               rkpm_ptr + id * STENCIL, E, plo, dx, EulerVelocityIndex, STENCIL);
             });
@@ -1205,7 +1213,6 @@ void mParticle::VelocityInterpolation(MultiFab &EulerVel,
 
 void mParticle::ComputeLagrangianForce(Real dt)
 {
-    BL_PROFILE("mParticle::ComputeLagrangianForce");
     if (verbose) Print() << "\tmParticle::ComputeLagrangianForce\n";
 
     for(mParIter pti( *mContainer, LOCAL_LEVEL); pti.isValid(); ++pti){
@@ -1371,7 +1378,6 @@ void ForceSpreadingRKPM_cir(
 void mParticle::ForceSpreading(MultiFab & EulerForce,
                                int type)
 {
-    BL_PROFILE("mParticle::ForceSpreading");
     if (verbose) Print() << "\tmParticle::ForceSpreading\n";
     const auto& gm = mContainer->GetParGDB()->Geom(LOCAL_LEVEL);
     auto plo = gm.ProbLoArray();
@@ -1395,11 +1401,13 @@ void mParticle::ForceSpreading(MultiFab & EulerForce,
         const auto ps = d_kernels.data();
 
         if (do_RKPM) {
-            const MAP_INFO* rkpm_ptr = d_rkpm_flat.data();
             constexpr int STENCIL = mParticle::RKPM_STENCIL_SIZE;
+            const bool local_stencil = fixed_rkpm;
+            const auto tile_offset = local_stencil ? rkpm_tile_offsets.at(pti.GetPairIndex()) : 0;
+            const MAP_INFO* rkpm_ptr = d_rkpm_flat.data() + tile_offset * STENCIL;
             ParallelFor(np,
             [=] AMREX_GPU_DEVICE (const int i) noexcept{
-                const auto p_id = p_ptr[i].id() - 1; // lagrangian marker's id
+                const Long p_id = local_stencil ? i : static_cast<Long>(p_ptr[i].id()) - 1;
                 const auto id = ids[i];  // particle's id
                 auto loc_ptr = ps[id].location;
                 auto dv = rkpm_ptr[p_id * STENCIL].eps;
@@ -1427,7 +1435,6 @@ void mParticle::ForceSpreading(MultiFab & EulerForce,
     }
     using pc = mParticleContainer::SuperParticleType;
     // particle id => thread id
-    BL_PROFILE_VAR("ForceSpreading::reduce_per_particle", blp_fsreduce);
 
     if (ParticleProperties::reduce_method == 1) {
         static bool printed_once = false;
@@ -1540,13 +1547,11 @@ void mParticle::ForceSpreading(MultiFab & EulerForce,
             cur_p.ib_moment += {Real(mx), Real(my), Real(mz)};
         }
     }
-    BL_PROFILE_VAR_STOP(blp_fsreduce);
     EulerForce.SumBoundary(ParticleProperties::euler_force_index, 3, gm.periodicity());
 }
 
 void mParticle::VelocityCorrection(MultiFab &Euler, MultiFab &EulerForce, Real dt) const
 {
-    BL_PROFILE("mParticle::VelocityCorrection");
     if(verbose) Print() << "\tmParticle::VelocityCorrection\n";
     MultiFab::Saxpy(Euler, dt, EulerForce, ParticleProperties::euler_force_index, ParticleProperties::euler_velocity_index, 3, 0); //VelocityCorrection
 }
@@ -1564,7 +1569,6 @@ void mParticle::UpdateParticlesReference(int iStep,
 {
     MultiFab AllParticlePVF(pvf.boxArray(), pvf.DistributionMap(), pvf.nComp(), pvf.nGrow());
     AllParticlePVF.setVal(0.0);
-    BL_PROFILE_VAR("UpdateParticles::phi_pvf_per_particle", blp_phipvf);
     //continue condition 6DOF
     for(auto& kernel : particle_kernels){
 
@@ -1628,7 +1632,6 @@ void mParticle::UpdateParticlesReference(int iStep,
         RecordOldValue(kernel);
         MultiFab::Add(AllParticlePVF, pvf, 0, 0, 1, 0); // do not copy ghost cell values
     }
-    BL_PROFILE_VAR_STOP(blp_phipvf);
     // calculate the pvf based on the information of all particles
     MultiFab::Copy(pvf, AllParticlePVF, 0, 0, 1, pvf.nGrow());
 }
@@ -1871,12 +1874,10 @@ void mParticle::UpdateParticlesFused(int iStep,
     Vector<Real> h_sums(NS * nk);
     Real* const d_sums_ptr = d_sums.data();
 
-    BL_PROFILE_VAR("UpdateParticles::phi_pvf_per_particle", blp_phipvf);
     int loop = ParticleProperties::loop_solid;
     while (loop > 0 && iStep > ParticleProperties::start_step) {
 
         // ---- local sums on the GPU: one small kernel per (particle, box) ----
-        BL_PROFILE_VAR("UpdateParticles::pvf_sums_local", blp_local);
         ParallelFor(NS * nk, [=] AMREX_GPU_DEVICE (int i) noexcept { d_sums_ptr[i] = 0.0; });
 
         for (int kidx = 0; kidx < nk; ++kidx) 
@@ -1940,10 +1941,8 @@ void mParticle::UpdateParticlesFused(int iStep,
                 });
             }
         }
-        BL_PROFILE_VAR_STOP(blp_local);
 
         // ---- one packed all-reduce, 6DOF on the I/O rank, one packed broadcast ----
-        BL_PROFILE_VAR("UpdateParticles::6dof_comm", blp_comm);
         Gpu::copyAsync(Gpu::deviceToHost, d_sums.begin(), d_sums.end(), h_sums.begin());
         Gpu::streamSynchronize();
         ParallelAllReduce::Sum(h_sums.data(), NS * nk, ParallelDescriptor::Communicator());
@@ -1959,7 +1958,6 @@ void mParticle::UpdateParticlesFused(int iStep,
             SixDOFUpdate(kern, dt);
         }
         BroadcastKernelState();
-        BL_PROFILE_VAR_STOP(blp_comm);
 
         loop--;
     }
@@ -1972,7 +1970,6 @@ void mParticle::UpdateParticlesFused(int iStep,
 
     // ---- pvf of all particles: accumulate in particle order, valid cells only,
     //      ghost cells stay zero (as in the reference path) ----
-    BL_PROFILE_VAR("UpdateParticles::pvf_accumulate", blp_acc);
     pvf.setVal(0.0);
     auto const& work_acc = PvfWorkList(pvf.boxArray(), pvf.DistributionMap(), loc_pvf, loc_pvf);
     for (auto const& w : work_acc) {
@@ -1989,8 +1986,6 @@ void mParticle::UpdateParticlesFused(int iStep,
             pv(i,j,k) += cell_pvf_at(i, j, k, dx, plo, loc[0], loc[1], loc[2], a, b, c, gtype, q);
         });
     }
-    BL_PROFILE_VAR_STOP(blp_acc);
-    BL_PROFILE_VAR_STOP(blp_phipvf);
 }
 
 void mParticle::UpdateParticles(int iStep,
@@ -2001,16 +1996,14 @@ void mParticle::UpdateParticles(int iStep,
                                 MultiFab& pvf,
                                 Real dt)
 {
-    BL_PROFILE("mParticle::UpdateParticles");
     if (verbose) Print() << "mParticle::UpdateParticles\n";
+    BL_PROFILE_VAR("dibm", dibm_profile);
     ib_time = time + dt;
     // start record
     auto UpdateParticlesStart = ParallelDescriptor::second();
 
     //Particle Collision calculation
-    BL_PROFILE_VAR("UpdateParticles::collision", blp_coll);
     DoParticleCollision(ParticleProperties::collision_model);
-    BL_PROFILE_VAR_STOP(blp_coll);
 
     static bool printed_once = false;
     if (!printed_once) {
@@ -2026,15 +2019,17 @@ void mParticle::UpdateParticles(int iStep,
         UpdateParticlesReference(iStep, Euler_old, Euler, phi_nodal, pvf, dt);
     }
 
-    BL_PROFILE_VAR("UpdateParticles::print", blp_print);
+#if defined(AMREX_TINY_PROFILING) && defined(AMREX_USE_GPU)
+    Gpu::streamSynchronizeAll();
+#endif
+    BL_PROFILE_VAR_STOP(dibm_profile);
+
     spend_time += ParallelDescriptor::second() - UpdateParticlesStart;
     ParallelDescriptor::ReduceRealMax(spend_time);
     Print() << "[DIBM] IB and update particle, step : "<< iStep <<", time : " << spend_time << "\n";
-    BL_PROFILE_VAR_STOP(blp_print);
 
     int particle_write_freq = ParticleProperties::write_freq;
     if (iStep % particle_write_freq == 0) {
-        BL_PROFILE_VAR("UpdateParticles::write_csv", blp_csv);
         // Every rank holds the complete particle state (all of it is either
         // all-reduced or broadcast above), so spread the per-particle CSV
         // files over the ranks round-robin. Creating a file on the parallel
@@ -2049,7 +2044,6 @@ void mParticle::UpdateParticles(int iStep,
                                    ? ib_time : time;
             WriteIBForceAndMoment(iStep, output_time, dt, particle_kernels[k]);
         }
-        BL_PROFILE_VAR_STOP(blp_csv);
     }
 
     // if (verbose) mContainer->WriteAsciiFile(Concatenate("particle", 4));
@@ -2101,161 +2095,205 @@ void mParticle::RecordOldValue(kernel& kernel)
     kernel.orientation_old = kernel.orientation;
 }
 
-void mParticle::ResolveLagrangianMarker(std::string marker_file) {
-    if (verbose) Print() << "\tmParticle::ResolveLagrangianMarker\n";
-    // resolve point dict to LargrangianMarker
-    /** point dict
-    {
-        0: (1.0565757615805609, 0.8544864844710995, 1.475),
-        ...
-    }
-    {
-        10: (0.7637951673013351, 1.1165430264314247, 1.425),
-        ...
-    }
-    **/
-
-    // txt file resolve
-    std::ifstream marker(marker_file);
+void mParticle::ResolveLagrangianMarker(std::string marker_file)
+{
+    std::ifstream file(marker_file);
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(file.is_open(), "Cannot open " + marker_file);
     std::string line;
-    size_t number;
-    size_t begin{0};
-    while (std::getline(marker, line)) {
-        // skip
-        if (line.empty() || line.find('{') != std::string::npos ) {
-            StartOfMarker.push_back(begin);
-            number = 0;
-            continue;
+    bool in_group = false;
+    while (std::getline(file, line)) {
+        const auto first = line.find_first_not_of(" \t\r");
+        if (first == std::string::npos || line[first] == '#') continue;
+
+        if (line[first] == '{') {
+            AMREX_ALWAYS_ASSERT(!in_group);
+            StartOfMarker.push_back(LargrangianMarker.size());
+            in_group = true;
+        } else if (line[first] == '}') {
+            AMREX_ALWAYS_ASSERT(in_group && LargrangianMarker.size() > StartOfMarker.back());
+            NumOfMarker.push_back(LargrangianMarker.size() - StartOfMarker.back());
+            in_group = false;
+        } else {
+            AMREX_ALWAYS_ASSERT(in_group);
+            const auto colon = line.find(':');
+            const auto open = line.find('(', colon);
+            const auto close = line.find(')', open);
+            AMREX_ALWAYS_ASSERT(open != std::string::npos && close != std::string::npos);
+            AMREX_ALWAYS_ASSERT_WITH_MESSAGE(std::stoul(line.substr(0, colon)) == LargrangianMarker.size(),
+                                           "RKPM marker IDs must be consecutive from zero.");
+            std::istringstream coordinates(line.substr(open + 1, close - open - 1));
+            RealVect position;
+            std::string value;
+            for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                AMREX_ALWAYS_ASSERT(static_cast<bool>(std::getline(coordinates, value, ',')));
+                position[d] = std::stod(value);
+            }
+            LargrangianMarker.push_back(position);
         }
-        if (line.find('}') != std::string::npos) {
-            NumOfMarker.push_back(number);
-            continue;
-        }
-        // clear blank char
-        line.erase(0, line.find_first_not_of(" \t"));
-        line.erase(line.find_last_not_of(" \t") + 1);
-        // sub location
-        size_t colon_pos = line.find(':');
-        size_t start = line.find('(');
-        size_t end = line.find(')');
-        std::string locations = line.substr(start + 1, end - start - 1);
-        // location
-        std::vector<Real> location;
-        std::stringstream vs(locations);
-        std::string v;
-        while (getline(vs, v, ',')) {
-            location.push_back(std::stod(v));
-        }
-        number++;
-        begin++;
-        LargrangianMarker.push_back(RealVect{location});
     }
-    Print() << "\tLargrangianMarker size : " << LargrangianMarker.size()  << "\n";
+    AMREX_ALWAYS_ASSERT(!in_group);
+    Print() << "[RKPM] " << LargrangianMarker.size() << " markers in "
+            << NumOfMarker.size() << " groups\n";
 }
 
-void mParticle::ResolveWithRPKM(std::string RKPM_file) {
-    if (verbose) Print() << "\tmParticle::ResolveWithRPKM\n";
-    // resolve RKPM file
-    /**
-    0: [
-        {"i": 4, "j": 3, "k": 6, "w": -0.309, "Vcell": 0.008, "eps":1.017},
-        {"i": 4, "j": 3, "k": 7, "w": -1.365, "Vcell": 0.008, "eps":1.017},
-        {"i": 4, "j": 3, "k": 8, "w": -1.327, "Vcell": 0.008, "eps":1.017},
-        ... # 平均27个欧拉点
-    ],
-    1: [...],
-    ...
-    **/
-    // txt file
-    std::ifstream RKPM(RKPM_file);
-    std::string line, dict_arr;
-    int key_id;
-    bool in_dict;
-    while (getline(RKPM, line)) {
-        // clear blank char
-        line.erase(0, line.find_first_not_of(" \t\r\n"));
-        line.erase(line.find_last_not_of(" \t\r\n") + 1);
-        // clear empty and #
-        if (line.empty() || line.find("#") == 0) continue;
-        size_t colonPos = line.find(':');
-        // dict start
-        if (colonPos != std::string::npos && line.find('[') != std::string::npos) {
-            key_id = std::stoi(line.substr(0, colonPos));
-            in_dict = true;
-            dict_arr = "";
+namespace {
+template <typename StoreStencil>
+void readRKPMStencils(const std::string& filename, StoreStencil store)
+{
+    std::ifstream file(filename);
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(file.is_open(), "Cannot open " + filename);
+    std::string line;
+    Vector<MAP_INFO> stencil;
+    int marker = -1;
+    while (std::getline(file, line)) {
+        const auto first = line.find_first_not_of(" \t\r");
+        if (first == std::string::npos || line[first] == '#') continue;
 
-            continue;
-        }
-        // get all {}
-        if (in_dict) {
-            dict_arr += line;
-        }
-        // dict end
-        if (in_dict && line.find(']') != std::string::npos) {
-            in_dict = false;
-            Vector<MAP_INFO> r;
-            int start = 0;
-            while ((start = dict_arr.find('{', start)) != std::string::npos) {
-                size_t end = dict_arr.find('}', start);
-                std::string str = dict_arr.substr(start, end - start + 1);
-                // resolve {}
-                str.erase(remove_if(str.begin(), str.end(), ::isspace), str.end());
-                int s = 0;
-                MAP_INFO t;
-                while ((s = str.find('"', s)) != std::string::npos) {
-                    size_t e = str.find('"', s + 1);
-                    std::string key = str.substr(s + 1, e - s - 1);
+        if (line.find('[') != std::string::npos) {
+            AMREX_ALWAYS_ASSERT(marker == -1);
+            marker = std::stoi(line);
+            AMREX_ALWAYS_ASSERT(marker >= 0);
+            stencil.clear();
+        } else if (line.find(']') != std::string::npos) {
+            AMREX_ALWAYS_ASSERT(marker >= 0 && !stencil.empty());
+            store(marker, stencil);
+            marker = -1;
+        } else if (marker >= 0) {
+            MAP_INFO row{};
+            auto key_begin = line.find('"');
+            while (key_begin != std::string::npos) {
+                const auto key_end = line.find('"', key_begin + 1);
+                const auto value_begin = line.find(':', key_end) + 1;
+                const auto value_end = line.find_first_of(",}", value_begin);
+                const auto key = line.substr(key_begin + 1, key_end - key_begin - 1);
+                const auto value = line.substr(value_begin, value_end - value_begin);
 
-                    s = str.find(':', e) + 1;
-                    size_t valueEnd = str.find_first_of(",}", s);
-                    std::string valueStr = str.substr(s, valueEnd - s);
+                if (key == "i") row.index[0] = std::stoi(value);
+                else if (key == "j") row.index[1] = std::stoi(value);
+                else if (key == "k") row.index[2] = std::stoi(value);
+                else if (key == "w") row.weight = std::stod(value);
+                else if (key == "Vcell") row.Vcell = std::stod(value);
+                else if (key == "eps") row.eps = std::stod(value);
 
-                    if (key == "i") t.index[0] = stoi(valueStr);
-                    else if (key == "j") t.index[1] = stoi(valueStr);
-                    else if (key == "k") t.index[2] = stoi(valueStr);
-                    else if (key == "w") t.weight = stod(valueStr);
-                    else if (key == "Vcell") t.Vcell = stod(valueStr);
-                    else if (key == "eps") t.eps = stod(valueStr);
-
-                    s = valueEnd + 1;
-                }
-                r.push_back(t);
-                start = end + 1;
+                key_begin = line.find('"', value_end);
             }
-            RKPM_MAP[key_id] = r;
-            continue;
+            stencil.push_back(row);
         }
     }
-    Print() << "\tRKPM mapping size : " << RKPM_MAP.size() << "\n";
+    AMREX_ALWAYS_ASSERT(marker == -1);
+}
+}
 
-    // Flatten RKPM_MAP into a contiguous device-accessible array for GPU ParallelFor
-    int max_key = 0;
-    for (const auto& [key, vec] : RKPM_MAP) {
-        max_key = std::max(max_key, key);
-        AMREX_ALWAYS_ASSERT(int(vec.size()) <= RKPM_STENCIL_SIZE);
-    }
-    h_rkpm_flat.resize((max_key + 1) * RKPM_STENCIL_SIZE);
-    for (const auto& [key, vec] : RKPM_MAP) {
-        const int n = int(vec.size());
-        for (int j = 0; j < n; ++j) {
-            h_rkpm_flat[key * RKPM_STENCIL_SIZE + j] = vec[j];
-        }
-        // Pad unused slots with a zero-weight entry that carries a VALID cell
-        // index (copied from the first real entry). The interpolation/spreading
-        // loops run over the fixed RKPM_STENCIL_SIZE and dereference each entry's
-        // index; without a valid padding index they would read cell (0,0,0),
-        // which is out of range for the particle's box.
-        MAP_INFO pad = (n > 0) ? vec[0] : MAP_INFO{};
+void mParticle::ResolveWithRPKM(std::string RKPM_file)
+{
+    std::map<int, Vector<MAP_INFO>> stencils;
+    readRKPMStencils(RKPM_file, [&](int marker, const Vector<MAP_INFO>& stencil) {
+        AMREX_ALWAYS_ASSERT(stencil.size() <= RKPM_STENCIL_SIZE);
+        AMREX_ALWAYS_ASSERT(stencils.emplace(marker, stencil).second);
+    });
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(stencils.size() == LargrangianMarker.size(),
+                                    "RKPM marker counts differ between .id and .lag.");
+    h_rkpm_flat.resize(stencils.size() * RKPM_STENCIL_SIZE);
+    for (const auto& [marker, stencil] : stencils) {
+        AMREX_ALWAYS_ASSERT(marker < stencils.size());
+        const auto dest = h_rkpm_flat.begin() + marker * RKPM_STENCIL_SIZE;
+        std::copy(stencil.begin(), stencil.end(), dest);
+        MAP_INFO pad = stencil.front();
         pad.weight = 0.0;
-        pad.Vcell  = 0.0;
-        for (int j = n; j < RKPM_STENCIL_SIZE; ++j) {
-            h_rkpm_flat[key * RKPM_STENCIL_SIZE + j] = pad;
-        }
+        pad.Vcell = 0.0;
+        std::fill(dest + stencil.size(), dest + RKPM_STENCIL_SIZE, pad);
     }
     d_rkpm_flat.resize(h_rkpm_flat.size());
-    Gpu::copyAsync(Gpu::hostToDevice, h_rkpm_flat.begin(), h_rkpm_flat.end(),
-                   d_rkpm_flat.begin());
-    Gpu::streamSynchronize();
+    Gpu::copy(Gpu::hostToDevice, h_rkpm_flat.begin(), h_rkpm_flat.end(), d_rkpm_flat.begin());
+}
+
+void mParticle::DistributeFixedRKPMStencils()
+{
+    BL_PROFILE("DistributeFixedRKPMStencils");
+    rkpm_tile_offsets.clear();
+    const int local_count = static_cast<int>(mContainer->NumberOfParticlesAtLevel(LOCAL_LEVEL, true, true));
+    Gpu::HostVector<int> local_ids(local_count);
+    {
+        Gpu::DeviceVector<int> device_ids(local_count);
+        std::size_t offset = 0;
+        for (mParIter pti(*mContainer, LOCAL_LEVEL); pti.isValid(); ++pti) {
+            rkpm_tile_offsets.emplace(pti.GetPairIndex(), offset);
+            const auto* markers = pti.GetArrayOfStructs().data();
+            auto* ids = device_ids.data() + offset;
+            const Long count = pti.numParticles();
+            ParallelFor(count, [=] AMREX_GPU_DEVICE (Long i) noexcept {
+                ids[i] = static_cast<int>(markers[i].id() - 1);
+            });
+            offset += count;
+        }
+        Gpu::copy(Gpu::deviceToHost, device_ids.begin(), device_ids.end(), local_ids.begin());
+    }
+
+    const int root = ParallelDescriptor::IOProcessorNumber();
+    const bool is_root = ParallelDescriptor::IOProcessor();
+    const auto counts = ParallelDescriptor::Gather(local_count, root);
+    std::vector<int> offsets(counts.size());
+    Vector<int> ids;
+    if (is_root) {
+        const auto total = std::accumulate(counts.begin(), counts.end(), std::size_t{0});
+        AMREX_ALWAYS_ASSERT(total == LargrangianMarker.size());
+        AMREX_ALWAYS_ASSERT(total <= std::numeric_limits<int>::max() /
+                                     (RKPM_STENCIL_SIZE * sizeof(MAP_INFO)));
+        std::partial_sum(counts.begin(), counts.end() - 1, offsets.begin() + 1);
+        ids.resize(total);
+    }
+    ParallelDescriptor::Gatherv(local_ids.data(), local_count, ids.data(), counts, offsets, root);
+
+    Vector<MAP_INFO> packed;
+    if (is_root) {
+        Vector<int> slots(ids.size(), -1);
+        for (int slot = 0; slot < static_cast<int>(ids.size()); ++slot) {
+            const int marker = ids[slot];
+            AMREX_ALWAYS_ASSERT(marker >= 0 && marker < static_cast<int>(ids.size()) && slots[marker] == -1);
+            slots[marker] = slot;
+        }
+
+        packed.resize(ids.size() * RKPM_STENCIL_SIZE);
+        readRKPMStencils("rkpm_mappings.lag", [&](int marker, const Vector<MAP_INFO>& stencil) {
+            AMREX_ALWAYS_ASSERT(marker < static_cast<int>(slots.size()) && slots[marker] >= 0);
+            AMREX_ALWAYS_ASSERT(stencil.size() == RKPM_STENCIL_SIZE);
+            const auto dest = packed.begin() + static_cast<std::size_t>(slots[marker]) * RKPM_STENCIL_SIZE;
+            std::copy(stencil.begin(), stencil.end(), dest);
+            slots[marker] = -1;
+        });
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(std::all_of(slots.begin(), slots.end(), [](int slot) {
+            return slot == -1;
+        }), "Some fixed RKPM markers have no stencil in .lag.");
+        const auto [min_count, max_count] = std::minmax_element(counts.begin(), counts.end());
+        Print() << "[RKPM] fixed markers=" << ids.size() << " per rank min/max="
+                << *min_count << '/' << *max_count << ", stencil entries="
+                << packed.size() << " per rank min/max=" << *min_count * RKPM_STENCIL_SIZE
+                << '/' << *max_count * RKPM_STENCIL_SIZE << '\n';
+    }
+
+    Gpu::HostVector<MAP_INFO> local(static_cast<std::size_t>(local_count) * RKPM_STENCIL_SIZE);
+    static_assert(std::is_trivially_copyable_v<MAP_INFO>);
+    constexpr int bytes_per_marker = RKPM_STENCIL_SIZE * sizeof(MAP_INFO);
+    std::vector<int> byte_counts(counts.size()), byte_offsets(offsets.size());
+    std::transform(counts.begin(), counts.end(), byte_counts.begin(),
+                   [=](int count) { return count * bytes_per_marker; });
+    std::transform(offsets.begin(), offsets.end(), byte_offsets.begin(),
+                   [=](int offset) { return offset * bytes_per_marker; });
+    BL_MPI_REQUIRE(MPI_Scatterv(packed.data(), byte_counts.data(), byte_offsets.data(), MPI_BYTE,
+                               local.data(), local_count * bytes_per_marker, MPI_BYTE, root,
+                               ParallelDescriptor::Communicator()));
+
+    // Tile order is fixed after Redistribute. Rebuild with each new container.
+    for (mParIter pti(*mContainer, LOCAL_LEVEL); pti.isValid(); ++pti) {
+        const Box cells = amrex::grow(pti.validbox(), GHOST_CELLS);
+        const auto start = local.begin() + rkpm_tile_offsets.at(pti.GetPairIndex()) * RKPM_STENCIL_SIZE;
+        const auto end = start + pti.numParticles() * RKPM_STENCIL_SIZE;
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(std::all_of(start, end, [&](const MAP_INFO& cell) {
+            return cells.contains(cell.index);
+        }), "A fixed RKPM stencil extends past its tile's valid and ghost cells.");
+    }
+    d_rkpm_flat.resize(local.size());
+    Gpu::copy(Gpu::hostToDevice, local.begin(), local.end(), d_rkpm_flat.begin());
 }
 
 int mParticle::StartOfLagrangianMarker(size_t index) {
@@ -2447,6 +2485,10 @@ void Particles::create_particles(const Geometry &gm,
     BL_PROFILE_VAR("create_particles::Redistribute", blp_redist);
     particle->mContainer->Redistribute(); // Still needs to redistribute here!
     BL_PROFILE_VAR_STOP(blp_redist);
+    if (particle->fixed_rkpm) {
+        particle->DistributeFixedRKPMStencils();
+        particle->syncKernelsToDevice();
+    }
     // A new container (initial grids, every regrid) holds the non-RKPM markers
     // at the particle centre until the next UpdateLagrangianMarker() moves them
     // to the surface. That call only redistributes when a centre has moved, so

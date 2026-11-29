@@ -205,20 +205,15 @@ def save_mappings_txt(
     with open(filename + ".lag", 'w') as f:
         f.write("{\n")
         for lag_id, eul_list in lag_to_eul_map.items():
-            # Write the marker ID and its Eulerian stencil.
-            f.write(f"    {lag_id}: [\n")
-            for eul_info in eul_list:
-                # Format one Eulerian cell entry.
-                line = (
-                    f"        {{"
-                    f"\"i\": {eul_info['i']}, "
-                    f"\"j\": {eul_info['j']}, "
-                    f"\"k\": {eul_info['k']}, "
-                    f"\"w\": {eul_info['w']}, "
-                    f"\"Vcell\": {eul_info['Vcell']}, "
-                    f"\"eps\": {eul_info['eps']}"
-                    f"}},\n"
-                )
-                f.write(line)
-            f.write("    ],\n")  # End the current marker list.
-        f.write("}")  # End the mapping dictionary.
+            write_lag_stencil(f, lag_id, eul_list)
+        f.write("}")
+
+
+def write_lag_stencil(file, marker_id, rows):
+    file.write(f"    {marker_id}: [\n")
+    for row in rows:
+        file.write(
+            f'        {{"i": {row["i"]}, "j": {row["j"]}, "k": {row["k"]}, '
+            f'"w": {row["w"]}, "Vcell": {row["Vcell"]}, "eps": {row["eps"]}}},\n'
+        )
+    file.write("    ],\n")
