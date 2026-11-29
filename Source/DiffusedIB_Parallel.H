@@ -82,12 +82,12 @@ enum DELTA_FUNCTION_TYPE{
     THREE_POINT_IB
 };
 
-typedef struct {
+struct MAP_INFO {
     IntVect index;
     Real weight;
     Real Vcell;
     Real eps;
-}MAP_INFO;
+};
 
 struct kernel{
     int id;
