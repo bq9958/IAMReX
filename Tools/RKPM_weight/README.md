@@ -67,11 +67,37 @@ python3 generate_ellipsoid_points.py -n 512 \
   --axes 0.0655 0.0437 0.0437 --output ellipsoid_points.txt --plot-areas
 ```
 
-For a transverse ellipsoid with its long axis along y, use
-`--axes 0.0437 0.0655 0.0437 --mirror-axis y`. This requires an even marker
-count and reflects the first half across the plane `y = center_y` in the
-same order. E3 relaxation includes the full mirrored cloud in its energy.
-Generate the `.id` and `.lag` from the new coordinate file.
+Use `--mirror-axis` to enforce exact reflection symmetry across coordinate
+planes passing through `--center` (E3 relaxation optimizes the fundamental-domain
+seed markers while evaluating pairwise energy across the full symmetric cloud):
+
+| `--mirror-axis` | Symmetry enforced | Marker-count requirement |
+|---|---|---|
+| `x`, `y`, or `z` | 1-plane reflection across the plane normal to that axis | `N` divisible by `2` |
+| `xy`, `xz`, or `yz` | 2-plane reflection across both coordinate planes | `N` divisible by `4` |
+| `xyz` (or `octant`) | 3-plane octant reflection (`±x, ±y, ±z`), giving zero centroid offset and zero products of inertia on any triaxial ellipsoid | `N` divisible by `8` |
+| `d4h` | 16-fold spheroidal symmetry (`±x, ±y, ±z` plus exchange of the two equal equatorial axes; requires at least two equal semi-axes) | `N` divisible by `16` |
+
+Examples of symmetric marker generation:
+
+```bash
+# Single-plane symmetry across y = center_y
+python3 generate_ellipsoid_points.py -n 512 \
+  --axes 0.0437 0.0655 0.0437 --mirror-axis y \
+  --output ellipsoid_points_y.txt
+
+# Three-plane octant symmetry on a general triaxial ellipsoid (N % 8 == 0)
+python3 generate_ellipsoid_points.py -n 2000 \
+  --axes 0.6 0.5 0.35 --mirror-axis octant \
+  --output ellipsoid_points_octant.txt
+
+# Full 16-fold D4h symmetry on an oblate spheroid with a = b (N % 16 == 0)
+python3 generate_ellipsoid_points.py -n 2000 \
+  --axes 0.5 0.5 0.3333333333333333 --mirror-axis d4h --iterations 6000 \
+  --output markers_body.txt
+```
+
+Generate `.id` and `.lag` mappings from the resulting coordinate file.
 
 The coordinate file uses `# X Y Z` followed by exactly N coordinate rows, ready
 for `main.py --geometry ... --body-frame`. The center defaults to the origin.

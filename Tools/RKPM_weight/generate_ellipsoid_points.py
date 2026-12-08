@@ -26,7 +26,85 @@ from scipy.special import elliprg
 from scipy.stats import qmc
 
 
-def _surface_samples(count, axes, seed, *, positive_z=False):
+MIRROR_CHOICES = ("x", "y", "z", "xy", "xz", "yz", "xyz", "octant", "d4h")
+_SINGLE_MIRROR_OPS = (
+    ((0, 1, 2), (1.0, 1.0, 1.0)),
+    ((0, 1, 2), (1.0, 1.0, -1.0)),
+)
+
+
+def _resolve_symmetry(mirror_axis, axes, num_points):
+    """Return coordinate permutation, group operations and fundamental-domain bounds."""
+    if mirror_axis is None:
+        order = np.arange(3)
+        return (None, order, order, (((0, 1, 2), (1.0, 1.0, 1.0)),),
+                False, 2.0 * np.pi, None)
+    if mirror_axis not in MIRROR_CHOICES:
+        raise ValueError(
+            "mirror_axis must be one of 'x', 'y', 'z', 'xy', 'xz', 'yz', "
+            "'xyz' ('octant'), 'd4h', or None"
+        )
+    mode = "xyz" if mirror_axis == "octant" else mirror_axis
+    eps = 1e-9
+
+    if mode in ("x", "y", "z"):
+        if num_points % 2:
+            raise ValueError("mirror symmetry requires an even number of points")
+        normal_axis = "xyz".index(mode)
+        order = np.arange(3)
+        order[[normal_axis, 2]] = order[[2, normal_axis]]
+        return (mode, order, np.argsort(order), _SINGLE_MIRROR_OPS,
+                True, 2.0 * np.pi, ((0.0, 0.5 * np.pi), (None, None)))
+
+    if mode in ("xy", "xz", "yz"):
+        if num_points % 4:
+            raise ValueError("two-plane mirror symmetry requires num_points divisible by 4")
+        mirrored = ["xyz".index(ch) for ch in mode]
+        free = next(i for i in range(3) if i not in mirrored)
+        order = np.asarray((mirrored[0], mirrored[1], free))
+        ops = tuple(
+            ((0, 1, 2), (float(sx), float(sy), 1.0))
+            for sx in (1, -1) for sy in (1, -1)
+        )
+        return (mode, order, np.argsort(order), ops,
+                False, 0.5 * np.pi, ((eps, np.pi - eps), (eps, 0.5 * np.pi - eps)))
+
+    if mode == "xyz":
+        if num_points % 8:
+            raise ValueError("octant mirror symmetry requires num_points divisible by 8")
+        order = np.arange(3)
+        ops = tuple(
+            ((0, 1, 2), (float(sx), float(sy), float(sz)))
+            for sx in (1, -1) for sy in (1, -1) for sz in (1, -1)
+        )
+        return (mode, order, order, ops,
+                True, 0.5 * np.pi, ((eps, 0.5 * np.pi - eps), (eps, 0.5 * np.pi - eps)))
+
+    # mode == "d4h": 8 octant reflections plus swap of two equal equatorial axes.
+    tol = 1e-12 * float(axes.max())
+    equal_pair = next(
+        ((i, j) for i, j in ((0, 1), (1, 2), (0, 2)) if abs(axes[i] - axes[j]) <= tol),
+        None,
+    )
+    if equal_pair is None:
+        raise ValueError("d4h symmetry requires at least two equal semi-axes")
+    if num_points % 16:
+        raise ValueError("d4h symmetry requires num_points divisible by 16")
+    polar = next(i for i in range(3) if i not in equal_pair)
+    order = np.asarray((equal_pair[0], equal_pair[1], polar))
+    octants = [
+        ((0, 1, 2), (float(sx), float(sy), float(sz)))
+        for sx in (1, -1) for sy in (1, -1) for sz in (1, -1)
+    ]
+    swapped = [
+        ((1, 0, 2), (float(sx), float(sy), float(sz)))
+        for sx in (1, -1) for sy in (1, -1) for sz in (1, -1)
+    ]
+    return ("d4h", order, np.argsort(order), tuple(octants + swapped),
+            True, 0.25 * np.pi, ((eps, 0.5 * np.pi - eps), (eps, 0.25 * np.pi - eps)))
+
+
+def _surface_samples(count, axes, seed, *, positive_z=False, phi_max=2.0 * np.pi):
     """Map sphere samples using the ellipsoid surface-area Jacobian.
 
     Under x=diag(a,b,c) u, dS=abc*||u/axes|| dOmega. Accepting a
@@ -34,15 +112,21 @@ def _surface_samples(count, axes, seed, *, positive_z=False):
     therefore samples ellipsoid area, rather than solid angle.
     Scrambled Sobol samples reduce quadrature noise and are reproducible.
     With positive_z, sample only the half above the z=0 plane.
+    With phi_max < 2*pi, restrict azimuth to (0, phi_max).
     """
     engine = qmc.Sobol(d=3, scramble=True, seed=seed)
     batch = 1 << max(10, (2 * count - 1).bit_length())
     accepted = []
     remaining = count
+    wedge_restricted = phi_max < 2.0 * np.pi
     while remaining:
         draws = engine.random(batch)
+        if wedge_restricted:
+            interior = ((draws[:, 0] > 1e-12) & (draws[:, 0] < 1.0 - 1e-12)
+                        & (draws[:, 1] > 1e-12) & (draws[:, 1] < 1.0 - 1e-12))
+            draws = draws[interior]
         z = 1.0 - draws[:, 0] if positive_z else 2.0 * draws[:, 0] - 1.0
-        phi = 2.0 * np.pi * draws[:, 1]
+        phi = phi_max * draws[:, 1]
         radius = np.sqrt(np.maximum(0.0, 1.0 - z * z))
         directions = np.column_stack((radius * np.cos(phi), radius * np.sin(phi), z))
         probability = np.linalg.norm(directions * (axes.min() / axes), axis=1)
@@ -58,18 +142,25 @@ def _reflect_z(points):
     return points * (1, 1, -1)
 
 
-def _riesz3_energy_gradient(angles, axes, block_size=256, *, mirror=False):
+def _riesz3_energy_gradient(angles, axes, block_size=256, *, mirror=False, symmetry_ops=None):
     """Mean pair E3 energy and analytic angular gradient on a scaled ellipsoid.
 
     Blocking bounds temporary storage to O(block_size*N); all pairs remain
     included. Mean-pair normalization does not change the minimizers.
     """
+    if symmetry_ops is None:
+        symmetry_ops = _SINGLE_MIRROR_OPS if mirror else (((0, 1, 2), (1.0, 1.0, 1.0)),)
     theta, phi = np.asarray(angles).reshape(-1, 2).T
     sine, cosine = np.sin(theta), np.cos(theta)
     sin_phi, cos_phi = np.sin(phi), np.cos(phi)
-    points = np.column_stack((sine*cos_phi, sine*sin_phi, cosine)) * axes
-    if mirror:
-        points = np.concatenate((points, _reflect_z(points)))
+    seed_points = np.column_stack((sine*cos_phi, sine*sin_phi, cosine)) * axes
+    if len(symmetry_ops) == 1:
+        points = seed_points
+    else:
+        points = np.concatenate(
+            [seed_points[:, list(perm)] * signs for perm, signs in symmetry_ops],
+            axis=0,
+        )
     count = len(points)
     pair_count = count * (count - 1) / 2
     cartesian_gradient = np.empty_like(points)
@@ -79,7 +170,7 @@ def _riesz3_energy_gradient(angles, axes, block_size=256, *, mirror=False):
         squared = cdist(points[start:stop], points, "sqeuclidean")
         squared[np.arange(stop-start), np.arange(start, stop)] = np.inf
         if np.any(squared == 0):
-            return np.inf, np.zeros(2*count)
+            return np.inf, np.zeros(len(angles))
         inverse = squared**-1.5
         energy += float(inverse.sum())
         weights = inverse / squared
@@ -88,10 +179,13 @@ def _riesz3_energy_gradient(angles, axes, block_size=256, *, mirror=False):
         cartesian_gradient[start:stop] = -3 * (
             weights.sum(axis=1)[:, None] * points[start:stop] - weighted_points
         ) / pair_count
-    if mirror:
-        # A change in a seed point also moves its reflected partner.
-        direct, reflected = np.split(cartesian_gradient, 2)
-        cartesian_gradient = direct + _reflect_z(reflected)
+    if len(symmetry_ops) > 1:
+        # A change in a seed point also moves all of its symmetry partners.
+        blocks = np.split(cartesian_gradient, len(symmetry_ops))
+        seed_gradient = np.zeros_like(seed_points)
+        for block, (perm, signs) in zip(blocks, symmetry_ops):
+            seed_gradient[:, list(perm)] += block * signs
+        cartesian_gradient = seed_gradient
     theta_derivative = np.column_stack((cosine*cos_phi, cosine*sin_phi, -sine)) * axes
     phi_derivative = np.column_stack((-sine*sin_phi, sine*cos_phi, np.zeros_like(sine))) * axes
     gradient = np.column_stack((np.sum(cartesian_gradient*theta_derivative, axis=1),
@@ -99,19 +193,25 @@ def _riesz3_energy_gradient(angles, axes, block_size=256, *, mirror=False):
     return 0.5 * energy / pair_count, gradient.ravel()
 
 
-def _relax_riesz3(points, axes, iterations, *, mirror):
+def _relax_riesz3(points, axes, iterations, *, mirror=False, symmetry_ops=None,
+                  angle_bounds_per_seed=None):
     """Minimize E3 with an angular surface constraint and L-BFGS-B."""
+    if symmetry_ops is None:
+        symmetry_ops = _SINGLE_MIRROR_OPS if mirror else (((0, 1, 2), (1.0, 1.0, 1.0)),)
+        if mirror and angle_bounds_per_seed is None:
+            angle_bounds_per_seed = ((0.0, np.pi / 2), (None, None))
     directions = points / axes
     angles = np.column_stack((np.arccos(np.clip(directions[:, 2], -1, 1)),
                               np.arctan2(directions[:, 1], directions[:, 0])))
 
     def objective(values):
-        return _riesz3_energy_gradient(values, axes, mirror=mirror)
+        return _riesz3_energy_gradient(values, axes, symmetry_ops=symmetry_ops)
 
     initial_energy = objective(angles.ravel())[0]
     # The reflected points take part in the same objective. Constrain the
-    # independent points to the positive half of the ellipsoid.
-    bounds = [(0.0, np.pi/2), (None, None)] * len(points) if mirror else None
+    # independent points to the fundamental symmetry wedge of the ellipsoid.
+    bounds = (list(angle_bounds_per_seed) * len(points)
+              if angle_bounds_per_seed is not None else None)
     result = minimize(objective, angles.ravel(), jac=True, bounds=bounds,
                       method="L-BFGS-B", options={"maxiter": iterations, "maxls": 40,
                       "maxfun": 50*iterations + 1, "ftol": 2e-13, "gtol": 1e-8,
@@ -143,9 +243,14 @@ def generate_ellipsoid_points(
     Angular parameterization keeps every iterate on the ellipsoid. The old
     sampled-centroid method remains available with method='centroid'. Neither
     method certifies equal-area cells or a global energy minimum.
-    Set mirror_axis to 'x', 'y', or 'z' to reflect across the plane through
-    center normal to that axis. An even count is required. The positive half
-    comes first, followed by its reflected points in the same order.
+    Set mirror_axis to:
+      - 'x', 'y', or 'z' for 1-plane reflection (N divisible by 2),
+      - 'xy', 'xz', or 'yz' for 2-plane reflection (N divisible by 4),
+      - 'xyz' (or 'octant') for 3-plane octant reflection (N divisible by 8),
+      - 'd4h' for 16-fold spheroidal symmetry when two semi-axes are equal
+        (N divisible by 16).
+    The fundamental-domain seed markers come first, followed by their symmetry
+    images in deterministic group order.
     With return_diagnostics=True, return (points, optimization_diagnostics).
     """
     axes = np.asarray(axes, dtype=float)
@@ -158,11 +263,11 @@ def generate_ellipsoid_points(
         raise ValueError("center must contain three finite coordinates")
     if method not in ("riesz3", "centroid"):
         raise ValueError("method must be 'riesz3' or 'centroid'")
-    if mirror_axis is not None and mirror_axis not in ("x", "y", "z"):
-        raise ValueError("mirror_axis must be 'x', 'y', 'z', or None")
-    mirror = mirror_axis is not None
-    if mirror and num_points % 2:
-        raise ValueError("mirror symmetry requires an even number of points")
+    (mode, coordinate_order, inv_order, symmetry_ops,
+     positive_z, phi_max, angle_bounds_per_seed) = _resolve_symmetry(
+        mirror_axis, axes, num_points
+    )
+    group_order = len(symmetry_ops)
     if iterations is None:
         iterations = 3000 if method == "riesz3" else 80
     if not isinstance(iterations, (int, np.integer)) or iterations < 0:
@@ -172,16 +277,17 @@ def generate_ellipsoid_points(
     if not isinstance(seed, (int, np.integer)) or seed < 0:
         raise ValueError("seed must be a nonnegative integer")
 
-    # Use the internal z coordinate as the normal to the reflection plane.
-    coordinate_order = np.arange(3)
-    if mirror:
-        normal_axis = "xyz".index(mirror_axis)
-        coordinate_order[[normal_axis, 2]] = coordinate_order[[2, normal_axis]]
     # Work in units of the largest semi-axis, independent of coordinate units.
     scale = axes.max()
     unit_axes = axes[coordinate_order] / scale
-    independent_count = num_points // 2 if mirror else num_points
-    points = _surface_samples(independent_count, unit_axes, seed, positive_z=mirror)
+    if mode == "d4h":
+        eq_axis = 0.5 * (unit_axes[0] + unit_axes[1])
+        unit_axes[0] = eq_axis
+        unit_axes[1] = eq_axis
+    independent_count = num_points // group_order
+    points = _surface_samples(
+        independent_count, unit_axes, seed, positive_z=positive_z, phi_max=phi_max
+    )
     diagnostics = {
         "method": method, "seed": int(seed), "requested_max_iterations": int(iterations),
         "iterations": 0, "converged": num_points == 1,
@@ -191,16 +297,22 @@ def generate_ellipsoid_points(
     if method == "riesz3":
         diagnostics.update(energy_exponent=3, force_magnitude_power=4,
                            energy_coordinate_scale=float(scale))
-    if mirror:
-        diagnostics["mirror_axis"] = mirror_axis
+    if mode is not None:
+        diagnostics["mirror_axis"] = mode
+        diagnostics["symmetry_group_order"] = group_order
     if iterations and num_points > 1 and method == "riesz3":
-        points, optimization = _relax_riesz3(points, unit_axes, iterations, mirror=mirror)
+        points, optimization = _relax_riesz3(
+            points, unit_axes, iterations, symmetry_ops=symmetry_ops,
+            angle_bounds_per_seed=angle_bounds_per_seed,
+        )
         diagnostics.update(optimization)
     elif iterations and num_points > 1:
-        # Each sample in the positive half is at least as close to a seed as
-        # to its reflection, so nearest-marker queries need only that half.
-        samples = _surface_samples(max(4096, samples_per_point * independent_count),
-                                   unit_axes, seed + 1, positive_z=mirror)
+        # Each sample in the fundamental cone is at least as close to a seed
+        # as to any symmetry image, so nearest-marker queries need only seeds.
+        samples = _surface_samples(
+            max(4096, samples_per_point * independent_count),
+            unit_axes, seed + 1, positive_z=positive_z, phi_max=phi_max,
+        )
         for iteration in range(iterations):
             _, labels = cKDTree(points).query(samples)
             counts = np.bincount(labels, minlength=independent_count)
@@ -218,8 +330,14 @@ def generate_ellipsoid_points(
             movement *= np.minimum(0.8, 0.15 / np.maximum(lengths, 1e-30))[:, None]
             updated = points + movement
             updated /= np.linalg.norm(updated / unit_axes, axis=1)[:, None]
-            if mirror:
+            if positive_z:
                 updated[:, 2] = np.abs(updated[:, 2])
+            if phi_max <= 0.5 * np.pi:
+                updated[:, 0] = np.abs(updated[:, 0])
+                updated[:, 1] = np.abs(updated[:, 1])
+            if mode == "d4h":
+                swap = updated[:, 0] < updated[:, 1]
+                updated[swap, :2] = updated[swap, 1::-1]
             change = np.max(np.linalg.norm(updated - points, axis=1))
             points = updated
             if change < 1e-6 / np.sqrt(num_points):
@@ -228,14 +346,18 @@ def generate_ellipsoid_points(
                            message="Centroid displacement tolerance reached" if change < 1e-6 / np.sqrt(num_points)
                            else "Centroid iteration limit reached",
                            max_displacement_normalized=float(change))
-    if mirror:
-        points = np.concatenate((points, _reflect_z(points)))
-    points = points[:, coordinate_order] * scale + center
-    if mirror:
-        positive = points[:independent_count, normal_axis]
-        negative = points[independent_count:, normal_axis]
-        if np.any(positive <= center[normal_axis]) or np.any(negative >= center[normal_axis]):
+    if group_order > 1:
+        if positive_z and np.any(points[:, 2] <= 0.0):
             raise ValueError("a mirror pair collapsed onto the symmetry plane")
+        if phi_max <= 0.5 * np.pi and (np.any(points[:, 0] <= 0.0) or np.any(points[:, 1] <= 0.0)):
+            raise ValueError("a mirror pair collapsed onto the symmetry plane")
+        if mode == "d4h" and np.any(points[:, 0] <= points[:, 1]):
+            raise ValueError("a mirror pair collapsed onto the symmetry plane")
+        points = np.concatenate(
+            [points[:, list(perm)] * signs for perm, signs in symmetry_ops],
+            axis=0,
+        )
+    points = points[:, inv_order] * scale + center
     return (points, diagnostics) if return_diagnostics else points
 
 
@@ -401,9 +523,10 @@ def main(argv=None):
                         help="placement method (default: riesz3, energy sum(1/r**3))")
     parser.add_argument("--iterations", type=int, default=None,
                         help="iteration limit (default: E3 3000, centroid 80; 0 disables)")
-    parser.add_argument("--mirror-axis", choices=("x", "y", "z"),
-                        help="mirror across the plane through the center normal to this axis "
-                             "(even point count)")
+    parser.add_argument("--mirror-axis", choices=MIRROR_CHOICES,
+                        help="symmetry mode across coordinate planes through the center: "
+                             "x/y/z (even N), xy/xz/yz (N%%4==0), xyz/octant (N%%8==0), "
+                             "or d4h for spheroids (N%%16==0)")
     parser.add_argument("--samples-per-point", type=int, default=64,
                         help="centroid-method quadrature samples per marker (default: 64; minimum: 8)")
     parser.add_argument("--seed", type=int, default=0, help="reproducible sampling seed (default: 0)")

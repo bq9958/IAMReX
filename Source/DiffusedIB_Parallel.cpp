@@ -195,14 +195,11 @@ Real nodal_phi_at (Real Xn, Real Yn, Real Zn,
         Real b2 = b * b;
         Real c2 = c * c;
         Real numerator = (xp2 / a2 + yp2 / b2 + zp2 / c2) - 1.0;
-        Real xp4 = xp2 * xp2;
-        Real yp4 = yp2 * yp2;
-        Real zp4 = zp2 * zp2;
         Real a4 = a2 * a2;
         Real b4 = b2 * b2;
         Real c4 = c2 * c2;
-        Real denominator = 2.0 * std::sqrt(xp4 / a4 + yp4 / b4 + zp4 / c4);
-        const Real denom_floor = Real(1.e-6) * amrex::min(a, amrex::min(b, c));  // to be consistent with calculate_phi_nodal
+        Real denominator = 2.0 * std::sqrt(xp2 / a4 + yp2 / b4 + zp2 / c4);
+        const Real denom_floor = Real(1.e-6) / amrex::max(a, amrex::max(b, c));  // to be consistent with calculate_phi_nodal
         return numerator / amrex::max(denominator, denom_floor);
     }
     return 0.0;
@@ -334,9 +331,9 @@ void calculate_phi_nodal(MultiFab& phi_nodal, kernel& current_kernel)
                 "geometry_type = 2 (ellipsoid) requires radius2 and radius3 to be set to positive values");
             Real b = current_kernel.radius2;  // semi-axis b
             Real c = current_kernel.radius3; // semi-axis c
-            // Floor the denominator relative to the smallest semi-axis so that the
-            // centre of the particle stays representable, including in FP32 builds.
-            const Real denom_floor = Real(1.e-6) * amrex::min(a, amrex::min(b, c));
+            // Floor the gradient magnitude (units 1/L) relative to 1/max(a,b,c) so that
+            // the centre of the particle stays representable, including in FP32 builds.
+            const Real denom_floor = Real(1.e-6) / amrex::max(a, amrex::max(b, c));
             ParallelFor(bx, [=]
                 AMREX_GPU_DEVICE(int i, int j, int k) noexcept
                 {
@@ -352,8 +349,8 @@ void calculate_phi_nodal(MultiFab& phi_nodal, kernel& current_kernel)
                     Real zp = body_offset[2];
 
 
-                    // Compute ellipsoid level set function using the formula:
-                    // d ≈ (x'^2/a^2 + y'^2/b^2 + z'^2/c^2 - 1) / (2 * sqrt(x'^4/a^4 + y'^4/b^4 + z'^4/c^4))
+                    // Compute ellipsoid level set function using the first-order signed-distance approximation:
+                    // d ≈ F / |∇F| = (x'^2/a^2 + y'^2/b^2 + z'^2/c^2 - 1) / (2 * sqrt(x'^2/a^4 + y'^2/b^4 + z'^2/c^4))
                     Real xp2 = xp * xp;
                     Real yp2 = yp * yp;
                     Real zp2 = zp * zp;
@@ -364,15 +361,11 @@ void calculate_phi_nodal(MultiFab& phi_nodal, kernel& current_kernel)
 
                     Real numerator = (xp2 / a2 + yp2 / b2 + zp2 / c2) - 1.0;
 
-                    Real xp4 = xp2 * xp2;
-                    Real yp4 = yp2 * yp2;
-                    Real zp4 = zp2 * zp2;
-
                     Real a4 = a2 * a2;
                     Real b4 = b2 * b2;
                     Real c4 = c2 * c2;
 
-                    Real denominator = 2.0 * std::sqrt(xp4 / a4 + yp4 / b4 + zp4 / c4);
+                    Real denominator = 2.0 * std::sqrt(xp2 / a4 + yp2 / b4 + zp2 / c4);
 
                     // Do not normalize here!
                     pnfab(i,j,k) = numerator / amrex::max(denominator, denom_floor);
@@ -537,7 +530,7 @@ void mParticle::InteractWithEuler(MultiFab &EulerVel,
         kernel.ib_moment.scale(0.0);
     }
     int type = ParticleProperties::delta_type;
-    //for 1 -> Ns是
+    //for 1 -> Ns
     int loop = ParticleProperties::loop_ns;
 
     // Sync kernel data to device memory for GPU ParallelFor

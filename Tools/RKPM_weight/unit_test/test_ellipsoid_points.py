@@ -121,6 +121,46 @@ class EllipsoidPointTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "even number of points"):
             generate_ellipsoid_points(25, (1, 1.5, 0.8), mirror_axis="y")
 
+    def test_multi_plane_and_d4h_symmetry_modes(self):
+        center = np.asarray((1.25, -0.75, 0.5))
+        octant_pts, diag = generate_ellipsoid_points(
+            64, (1.0, 1.5, 0.8), center=center, mirror_axis="octant",
+            iterations=12, return_diagnostics=True,
+        )
+        self.assertEqual(octant_pts.shape, (64, 3))
+        self.assertEqual(diag["mirror_axis"], "xyz")
+        self.assertEqual(diag["symmetry_group_order"], 8)
+        rel = octant_pts - center
+        np.testing.assert_allclose(rel.mean(axis=0), 0.0, atol=1e-15)
+        for axis in range(3):
+            mirrored = rel.copy()
+            mirrored[:, axis] *= -1
+            dists = cKDTree(rel).query(mirrored, k=1)[0]
+            np.testing.assert_allclose(dists, 0.0, atol=1e-15)
+
+        d4h_pts, d4h_diag = generate_ellipsoid_points(
+            64, (0.5, 0.5, 1.0 / 3.0), mirror_axis="d4h",
+            iterations=12, return_diagnostics=True,
+        )
+        self.assertEqual(d4h_pts.shape, (64, 3))
+        self.assertEqual(d4h_diag["mirror_axis"], "d4h")
+        self.assertEqual(d4h_diag["symmetry_group_order"], 16)
+        np.testing.assert_allclose(d4h_pts.mean(axis=0), 0.0, atol=1e-15)
+        self.assertAlmostEqual(
+            float(np.mean(d4h_pts[:, 0] ** 2)),
+            float(np.mean(d4h_pts[:, 1] ** 2)),
+            places=15,
+        )
+        swapped = d4h_pts[:, [1, 0, 2]]
+        np.testing.assert_allclose(cKDTree(d4h_pts).query(swapped, k=1)[0], 0.0, atol=1e-15)
+
+        with self.assertRaisesRegex(ValueError, "divisible by 8"):
+            generate_ellipsoid_points(60, (1.0, 1.5, 0.8), mirror_axis="xyz")
+        with self.assertRaisesRegex(ValueError, "two equal semi-axes"):
+            generate_ellipsoid_points(64, (1.0, 1.5, 0.8), mirror_axis="d4h")
+        with self.assertRaisesRegex(ValueError, "divisible by 16"):
+            generate_ellipsoid_points(24, (0.5, 0.5, 1.0 / 3.0), mirror_axis="d4h")
+
     def test_e3_energy_and_gradient_against_pair_distances(self):
         axes = np.asarray((1.0, 1.5, 0.8))
         angles = np.random.default_rng(15).uniform(0.2, 1.4, 16)
