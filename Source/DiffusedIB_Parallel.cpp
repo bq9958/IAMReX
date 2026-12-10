@@ -1485,38 +1485,39 @@ void mParticle::ForceSpreading(MultiFab & EulerForce,
         }
         // ===== original: 6 ReduceSum + 6 ParallelAllReduce per kernel =====
         for (auto& cur_p : particle_kernels) { // gm position
+            const int cur_id = cur_p.id;
             auto fx = ReduceSum(*mContainer, [=] AMREX_GPU_HOST_DEVICE(const pc& p) -> ParticleReal{
-                if (p.idata(M_ID) == cur_p.id) {
+                if (p.idata(M_ID) == cur_id) {
                     return p.rdata(P_ATTR_REAL::Fx_Marker);
                 }
                 return 0.;
             });
             auto fy = ReduceSum(*mContainer, [=] AMREX_GPU_HOST_DEVICE(const pc& p) -> ParticleReal{
-                if (p.idata(M_ID) == cur_p.id) {
+                if (p.idata(M_ID) == cur_id) {
                     return p.rdata(P_ATTR_REAL::Fy_Marker);
                 }
                 return 0.;
             });
             auto fz = ReduceSum(*mContainer, [=] AMREX_GPU_HOST_DEVICE(const pc& p) -> ParticleReal{
-                if (p.idata(M_ID) == cur_p.id) {
+                if (p.idata(M_ID) == cur_id) {
                     return p.rdata(P_ATTR_REAL::Fz_Marker);
                 }
                 return 0.;
             });
             auto mx = ReduceSum(*mContainer, [=] AMREX_GPU_HOST_DEVICE(const pc& p) -> ParticleReal{
-                if (p.idata(M_ID) == cur_p.id) {
+                if (p.idata(M_ID) == cur_id) {
                     return p.rdata(P_ATTR_REAL::Mx_Marker);
                 }
                 return 0.;
             });
             auto my = ReduceSum(*mContainer, [=] AMREX_GPU_HOST_DEVICE(const pc& p) -> ParticleReal{
-                if (p.idata(M_ID) == cur_p.id) {
+                if (p.idata(M_ID) == cur_id) {
                     return p.rdata(P_ATTR_REAL::My_Marker);
                 }
                 return 0.;
             });
             auto mz = ReduceSum(*mContainer, [=] AMREX_GPU_HOST_DEVICE(const pc& p) -> ParticleReal{
-                if (p.idata(M_ID) == cur_p.id) {
+                if (p.idata(M_ID) == cur_id) {
                     return p.rdata(P_ATTR_REAL::Mz_Marker);
                 }
                 return 0.;
