@@ -162,28 +162,42 @@ class EllipsoidPointTests(unittest.TestCase):
             generate_ellipsoid_points(24, (0.5, 0.5, 1.0 / 3.0), mirror_axis="d4h")
 
     def test_e3_energy_and_gradient_against_pair_distances(self):
-        axes = np.asarray((1.0, 1.5, 0.8))
-        angles = np.random.default_rng(15).uniform(0.2, 1.4, 16)
+        rng = np.random.default_rng(15)
+        seed_points = rng.uniform(0.2, 1.4, (8, 3))
 
-        def reference(vector, mirror):
-            theta, phi = vector.reshape(-1, 2).T
-            points = np.column_stack((np.sin(theta)*np.cos(phi),
-                                      np.sin(theta)*np.sin(phi), np.cos(theta))) * axes
+        def reference(points, mirror):
             if mirror:
                 points = np.concatenate((points, points * (1, 1, -1)))
             return np.mean(pdist(points)**-3)
 
         for mirror in (False, True):
             with self.subTest(mirror=mirror):
-                energy, gradient = _riesz3_energy_gradient(angles, axes, block_size=3, mirror=mirror)
-                self.assertAlmostEqual(energy, reference(angles, mirror))
-                finite = np.empty_like(angles)
-                for index in range(len(angles)):
-                    plus, minus = angles.copy(), angles.copy()
-                    plus[index] += 1e-6
-                    minus[index] -= 1e-6
-                    finite[index] = (reference(plus, mirror)-reference(minus, mirror))/2e-6
-                self.assertLess(np.linalg.norm(gradient-finite)/np.linalg.norm(finite), 2e-7)
+                energy, gradient = _riesz3_energy_gradient(
+                    seed_points, block_size=3, mirror=mirror
+                )
+                self.assertAlmostEqual(energy, reference(seed_points, mirror))
+                finite = np.empty_like(seed_points)
+                for row in range(len(seed_points)):
+                    for col in range(3):
+                        plus, minus = seed_points.copy(), seed_points.copy()
+                        plus[row, col] += 1e-6
+                        minus[row, col] -= 1e-6
+                        finite[row, col] = (
+                            reference(plus, mirror) - reference(minus, mirror)
+                        ) / 2e-6
+                self.assertLess(np.linalg.norm(gradient - finite) / np.linalg.norm(finite), 2e-7)
+
+    def test_d4h_converges_cleanly_on_gpu_sedimentation_case(self):
+        axes = (0.5, 0.5, 1.0 / 3.0)
+        points, diagnostics = generate_ellipsoid_points(
+            2000, axes, mirror_axis="d4h", seed=0, return_diagnostics=True,
+        )
+        self.assertTrue(diagnostics["converged"])
+        self.assertGreater(diagnostics["iterations"], 0)
+        self.assertLess(diagnostics["final_normalized_mean_pair_energy"], 15.0)
+        nearest = cKDTree(points).query(points, k=2)[0][:, 1]
+        self.assertGreater(nearest.min(), 0.75 * nearest.mean())
+        self.assertLess(nearest.std() / nearest.mean(), 0.06)
 
     def test_e3_reports_energy_descent_and_iteration_limit(self):
         _, diagnostics = generate_ellipsoid_points(24, (1, 1.5, 1), iterations=1,
