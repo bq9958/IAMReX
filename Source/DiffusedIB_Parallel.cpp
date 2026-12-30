@@ -3,6 +3,7 @@
 //
 
 
+#include <AMReX_GpuAsyncArray.H>
 #include <AMReX_Math.H>
 #include <AMReX_Print.H>
 
@@ -15,6 +16,7 @@
 #include <iamr_constants.H>
 
 #include "DiffusedIB_Parallel.H"
+#include "DIBMPeriodicity.H"
 #include <AMReX_MPMD.H>
 
 #include <cmath>
@@ -23,6 +25,7 @@
 #include <sstream>
 #include <limits>
 #include <iomanip>
+#include <optional>
 namespace fs = std::filesystem;
 
 #define GHOST_CELLS 2
@@ -170,20 +173,17 @@ RealVect worldToBodyOffset(const GpuArray<Real, 4>& q, const RealVect& world_off
     return result;
 };
 
-// Nodal level-set value of one particle at node (Xn,Yn,Zn). Same formulas as
-// calculate_phi_nodal(): sphere -> signed distance normalised by the radius,
-// ellipsoid -> first-order approximation left unnormalised, anything else -> 0.
+// Nodal level-set value of one particle at node (Xn,Yn,Zn).
+// generalized for ellipsoid. d = F/|∇F| = (x'^2/a^2 + y'^2/b^2 + z'^2/c^2 - 1) / (2 * sqrt(x'^2/a^4 + y'^2/b^4 + z'^2/c^4))
 AMREX_INLINE AMREX_GPU_DEVICE
 Real nodal_phi_at (Real Xn, Real Yn, Real Zn,
-                   Real Xp, Real Yp, Real Zp,
+                   dibm::PeriodicDomain const& periodic, RealVect const& centre,
                    Real a, Real b, Real c, int geometry_type, const GpuArray<Real, 4>& q) noexcept
 {
+    const RealVect world_offset = periodic.displacement(RealVect(Xn, Yn, Zn), centre);
     if (geometry_type == 1) {
-        Real phi = std::sqrt( (Xn - Xp)*(Xn - Xp)
-                            + (Yn - Yp)*(Yn - Yp) + (Zn - Zp)*(Zn - Zp)) - a;
-        return phi / a;
+        return (world_offset.vectorLength() - a) / a;
     } else if (geometry_type == 2) {
-        RealVect world_offset{Xn-Xp, Yn-Yp, Zn-Zp};
         RealVect body_offset = worldToBodyOffset(q, world_offset);
         Real xp = body_offset[0];
         Real yp = body_offset[1];
@@ -205,13 +205,11 @@ Real nodal_phi_at (Real Xn, Real Yn, Real Zn,
     return 0.0;
 }
 
-// Volume fraction of cell (i,j,k) from the 8 analytic nodal values of one
-// particle. Same arithmetic (and summation order) as calculate_phi_nodal()
-// followed by nodal_phi_to_pvf(), without materialising phi_nodal.
+// Volume fraction of cell (i,j,k) from the 8 analytic nodal values of one particle.
 AMREX_INLINE AMREX_GPU_DEVICE
 Real cell_pvf_at (int i, int j, int k,
                   GpuArray<Real,3> const& dx, GpuArray<Real,3> const& plo,
-                  Real Xp, Real Yp, Real Zp,
+                  dibm::PeriodicDomain const& periodic, RealVect const& centre,
                   Real a, Real b, Real c, int geometry_type, const GpuArray<Real, 4>& q) noexcept
 {
     Real num = 0.0;
@@ -220,7 +218,7 @@ Real cell_pvf_at (int i, int j, int k,
         for (int jj = j; jj <= j+1; ++jj) {
             for (int ii = i; ii <= i+1; ++ii) {
                 const Real ph = nodal_phi_at(ii * dx[0] + plo[0], jj * dx[1] + plo[1], kk * dx[2] + plo[2],
-                                             Xp, Yp, Zp, a, b, c, geometry_type, q);
+                                             periodic, centre, a, b, c, geometry_type, q);
                 num += (-ph) * nodal_phi_to_heavi(-ph);
                 deo += std::abs(ph);
             }
@@ -229,9 +227,7 @@ Real cell_pvf_at (int i, int j, int k,
     return num / (deo + 1.e-12);
 }
 
-// Index-space box containing every cell whose pvf can be non-zero for a body
-// of extent R centred at loc: such a cell has a node strictly inside the body,
-// i.e. within R of the centre. One extra cell of margin on each side.
+// select grid index box that contains the particle with radius R
 Box particle_index_box (const RealVect& loc, Real R)
 {
     const auto& dx  = ParticleProperties::dx;
@@ -285,10 +281,7 @@ void nodal_phi_to_pvf(MultiFab& pvf, const MultiFab& phi_nodal)
 
 }
 
-// Fill phi_nodal with the nodal level set of a single particle: negative inside
-// the body, positive outside. Handles geometry_type = 1 (sphere, signed distance
-// normalised by the radius) and geometry_type = 2 (ellipsoid, a first-order
-// approximation that is deliberately left unnormalised). Any other value aborts.
+// Fill phi_nodal with the nodal level set of a single particle
 void calculate_phi_nodal(MultiFab& phi_nodal, kernel& current_kernel)
 {
     BL_PROFILE("DiffusedIB::calculate_phi_nodal");
@@ -296,86 +289,26 @@ void calculate_phi_nodal(MultiFab& phi_nodal, kernel& current_kernel)
 
     const auto q = current_kernel.orientation;
 
-    Real Xp = current_kernel.location[0];
-    Real Yp = current_kernel.location[1];
-    Real Zp = current_kernel.location[2];
-    Real a = current_kernel.radius;
-    int geometry_type = current_kernel.geometry_type;
-
-    // Only set the valid cells of phi_nodal
-    for (MFIter mfi(phi_nodal,TilingIfNotGPU()); mfi.isValid(); ++mfi)
-    {
-        const Box& bx = mfi.tilebox();
+    const auto periodic = dibm::periodicity();
+    const auto centre = periodic.wrap(current_kernel.location);
+    const Real a = current_kernel.radius;
+    const Real b = current_kernel.radius2;
+    const Real c = current_kernel.radius3;
+    const int geometry_type = current_kernel.geometry_type;
+    if (geometry_type == 2) {
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(b > 0.0 && c > 0.0,
+            "geometry_type = 2 (ellipsoid) requires positive radius2 and radius3");
+    } else if (geometry_type != 1) {
+        Abort("Unsupported geometry type. Only geometry_type = 1 (sphere) and 2 (ellipsoid) are supported.");
+    }
+    const auto dx = ParticleProperties::dx;
+    const auto plo = ParticleProperties::plo;
+    for (MFIter mfi(phi_nodal,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const& pnfab = phi_nodal.array(mfi);
-        auto dx = ParticleProperties::dx;
-        auto plo = ParticleProperties::plo;
-
-        if (geometry_type == 1) {
-            // Sphere geometry
-            ParallelFor(bx, [=]
-                AMREX_GPU_DEVICE(int i, int j, int k) noexcept
-                {
-                    Real Xn = i * dx[0] + plo[0];
-                    Real Yn = j * dx[1] + plo[1];
-                    Real Zn = k * dx[2] + plo[2];
-
-                    pnfab(i,j,k) = std::sqrt( (Xn - Xp)*(Xn - Xp)
-                            + (Yn - Yp)*(Yn - Yp)  + (Zn - Zp)*(Zn - Zp)) - a;
-                    pnfab(i,j,k) = pnfab(i,j,k) / a;
-
-                }
-            );
-        } else if (geometry_type == 2) {
-            // Ellipsoid geometry
-            AMREX_ALWAYS_ASSERT_WITH_MESSAGE(current_kernel.radius2 > 0.0 && current_kernel.radius3 > 0.0,
-                "geometry_type = 2 (ellipsoid) requires radius2 and radius3 to be set to positive values");
-            Real b = current_kernel.radius2;  // semi-axis b
-            Real c = current_kernel.radius3; // semi-axis c
-            // Floor the gradient magnitude (units 1/L) relative to 1/max(a,b,c) so that
-            // the centre of the particle stays representable, including in FP32 builds.
-            const Real denom_floor = Real(1.e-6) / amrex::max(a, amrex::max(b, c));
-            ParallelFor(bx, [=]
-                AMREX_GPU_DEVICE(int i, int j, int k) noexcept
-                {
-                    Real Xn = i * dx[0] + plo[0];
-                    Real Yn = j * dx[1] + plo[1];
-                    Real Zn = k * dx[2] + plo[2];
-
-                    // Relative coordinates to ellipsoid center
-                    RealVect world_offset = {Xn-Xp, Yn-Yp, Zn-Zp};
-                    RealVect body_offset = worldToBodyOffset(q, world_offset);
-                    Real xp = body_offset[0];
-                    Real yp = body_offset[1];
-                    Real zp = body_offset[2];
-
-
-                    // Compute ellipsoid level set function using the first-order signed-distance approximation:
-                    // d ≈ F / |∇F| = (x'^2/a^2 + y'^2/b^2 + z'^2/c^2 - 1) / (2 * sqrt(x'^2/a^4 + y'^2/b^4 + z'^2/c^4))
-                    Real xp2 = xp * xp;
-                    Real yp2 = yp * yp;
-                    Real zp2 = zp * zp;
-
-                    Real a2 = a * a;
-                    Real b2 = b * b;
-                    Real c2 = c * c;
-
-                    Real numerator = (xp2 / a2 + yp2 / b2 + zp2 / c2) - 1.0;
-
-                    Real a4 = a2 * a2;
-                    Real b4 = b2 * b2;
-                    Real c4 = c2 * c2;
-
-                    Real denominator = 2.0 * std::sqrt(xp2 / a4 + yp2 / b4 + zp2 / c4);
-
-                    // Do not normalize here!
-                    pnfab(i,j,k) = numerator / amrex::max(denominator, denom_floor);
-
-                }
-            );
-        } else {
-            Print() << "Particle (" << current_kernel.id << ") has unsupported geometry_type: " << geometry_type << "\n";
-            Abort("Unsupported geometry type. Only geometry_type = 1 (sphere) and 2 (ellipsoid) are supported.");
-        }
+        ParallelFor(mfi.tilebox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+            pnfab(i,j,k) = nodal_phi_at(i*dx[0]+plo[0], j*dx[1]+plo[1], k*dx[2]+plo[2],
+                                        periodic, centre, a, b, c, geometry_type, q);
+        });
     }
 }
 
@@ -387,7 +320,7 @@ void CalculateSumU_cir (RealVect& sum,
 {
     auto const& E_data = E.const_arrays();
     auto const& pvf_data = pvf.const_arrays();
-    // cell volume dx*dy*dz, not dx^3: the grid may be anisotropic (e.g. 1:2:2)
+    // cell volume dx*dy*dz, not dx^3. grid may be anisotropic
     const auto& dx = ParticleProperties::dx;
     const Real d = AMREX_D_TERM(dx[0], *dx[1], *dx[2]);
     GpuTuple<Real, Real, Real> tmpSum = ParReduce(TypeList<ReduceOpSum,ReduceOpSum,ReduceOpSum>{}, TypeList<Real, Real, Real>{},E, IntVect{0},
@@ -413,6 +346,8 @@ void CalculateSumT_cir (RealVect& sum,
 {
     auto plo = ParticleProperties::plo;
     auto dx = ParticleProperties::dx;
+    const auto periodic = dibm::periodicity();
+    const auto centre = periodic.wrap(pLoc);
 
     auto const& E_data = E.const_arrays();
     auto const& pvf_data = pvf.const_arrays();
@@ -430,7 +365,8 @@ void CalculateSumT_cir (RealVect& sum,
         Real vy = E_(i, j, k, EulerVelIndex + 1);
         Real vz = E_(i, j, k, EulerVelIndex + 2);
 
-        RealVect tmp = RealVect(x - pLoc[0], y - pLoc[1], z - pLoc[2]).crossProduct(RealVect(vx, vy, vz));
+        const auto arm = periodic.displacement(RealVect(x, y, z), centre);
+        const auto tmp = arm.crossProduct(RealVect(vx, vy, vz));
 
         return {
             tmp[0] * d * pvf_(i, j, k),
@@ -544,15 +480,10 @@ void mParticle::InteractWithEuler(MultiFab &EulerVel,
         if(verbose) Print() << "[Particle] Ns loop index : " << loop << "\n";
 
         EulerForce.setVal(0.0);
-        // 清空拉格朗日点的所有的信息，并更新位置
         UpdateLagrangianMarker();
-        // 速度插值
         VelocityInterpolation(EulerVel, type);
-        // IB力
         ComputeLagrangianForce(dt);
-        // 弥散
         ForceSpreading(EulerForce, type);
-        // 速度修正
         VelocityCorrection(EulerVel, EulerForce, dt);
         loop--;
     }
@@ -562,12 +493,40 @@ void mParticle::InteractWithEuler(MultiFab &EulerVel,
 
 void mParticle::RefreshRKPMWeights()
 {
-    if (!do_RKPM || !amrex::MPMD::Initialized() || m_mpmd_exchange_done) return;
-    // m_mpmd_exchange_done = true;
-
+    if (!do_RKPM || m_mpmd_exchange_done) return;
     const int Nm = static_cast<int>(LargrangianMarker.size());
-    const int server_root = amrex::MPMD::NProcs() - 1;
     const int nw = Nm * RKPM_STENCIL_SIZE;
+    AMREX_ALWAYS_ASSERT(h_rkpm_flat.size() == static_cast<size_t>(nw));
+    const auto& gm = mContainer->GetParGDB()->Geom(LOCAL_LEVEL);
+    const auto& domain = gm.Domain();
+    if (!amrex::MPMD::Initialized()) {
+        // A fixed .lag file may store the primary cell on the opposite face.
+        // Lift it to the marker's ghost cells without changing weight order.
+        // This does not regenerate weights for a moving body (use MPMD).
+        if (!gm.isAnyPeriodic()) return;
+        const auto plo = gm.ProbLoArray();
+        const auto dxinv = gm.InvCellSizeArray();
+        bool changed = false;
+        for (int m = 0; m < Nm; ++m) {
+            for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                const int ic = static_cast<int>(std::floor((LargrangianMarker[m][d] - plo[d]) * dxinv[d]));
+                const int n = domain.length(d);
+                for (int j = 0; j < RKPM_STENCIL_SIZE; ++j) {
+                    int& k = h_rkpm_flat[m * RKPM_STENCIL_SIZE + j].index[d];
+                    if (gm.isPeriodic(d) && std::abs(k - ic) > n / 2) {
+                        k -= n * static_cast<int>(std::round(Real(k - ic) / n));
+                        changed = true;
+                    }
+                    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(std::abs(k - ic) <= GHOST_CELLS,
+                        "Static RKPM stencil is no longer local to its marker. Use MPMD for moving markers.");
+                }
+            }
+        }
+        if (changed) Gpu::copy(Gpu::hostToDevice, h_rkpm_flat.begin(), h_rkpm_flat.end(), d_rkpm_flat.begin());
+        return;
+    }
+
+    const int server_root = amrex::MPMD::NProcs() - 1;
 
     Vector<float> h_w(nw);
     Vector<int> h_stencil_indices(3*nw);
@@ -599,13 +558,20 @@ void mParticle::RefreshRKPMWeights()
     // broadcast stencil indices to all procs
     ParallelDescriptor::Bcast(h_stencil_indices.data(), 3*nw, ParallelDescriptor::IOProcessorNumber());
 
-    // copy to device weight
-    AMREX_ALWAYS_ASSERT(h_rkpm_flat.size() == static_cast<size_t>(nw));
+    // The 3x3x3 stencil from MPMD is already local to the wrapped marker.
+    // Preserve -1/N etc. in periodic directions for FillBoundary/SumBoundary.
+    // The Python grid-line snap can move the stencil by one additional cell.
+    Box allowed = domain;
+    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+        if (gm.isPeriodic(d)) allowed.grow(d, GHOST_CELLS);
+    }
     for (int i = 0; i < nw; ++i) {
         h_rkpm_flat[i].weight = static_cast<Real>(h_w[i]);
         h_rkpm_flat[i].index[0] = static_cast<int>(h_stencil_indices[3*i]);
         h_rkpm_flat[i].index[1] = static_cast<int>(h_stencil_indices[3*i+1]);
         h_rkpm_flat[i].index[2] = static_cast<int>(h_stencil_indices[3*i+2]);
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(allowed.contains(h_rkpm_flat[i].index),
+            "MPMD RKPM stencil crosses a nonperiodic wall or exceeds the periodic ghost cells.");
     }
     if (ParallelDescriptor::MyProc() == ParallelDescriptor::IOProcessorNumber()) {
         Print() << "[particle-center] " << (h_rkpm_flat[1*RKPM_STENCIL_SIZE+13].index) << "\n";
@@ -690,7 +656,7 @@ void mParticle::InitParticles(const Vector<Real>& x,
         mKernel.omega[1] = Oy[real_index];
         mKernel.omega[2] = Oz[real_index];
         for (int d=0; d<=3; d++) {
-                    mKernel.orientation[d] = orientation[d];
+            mKernel.orientation[d] = orientation[d];
         }
         // use current state to initialize old state
         mKernel.location_old = mKernel.location;
@@ -834,9 +800,10 @@ void mParticle::InitParticles(const Vector<Real>& x,
         RealVect center = particle_kernels[0].location;
         rkpm_reference_offsets.resize(LargrangianMarker.size());
         GpuArray<Real, 4> q = particle_kernels[0].orientation;
+        const auto periodic = dibm::periodicity();
         for (int i=0; i<LargrangianMarker.size(); i++) {
-            RealVect marker_position = LargrangianMarker[i];
-            RealVect world_offset = marker_position - center;
+            // A file may already contain markers on both sides of a periodic face.
+            const RealVect world_offset = periodic.displacement(LargrangianMarker[i], center);
             RealVect body_offset = worldToBodyOffset(q, world_offset);
             rkpm_reference_offsets[i] = {body_offset[0], body_offset[1], body_offset[2]};
         }
@@ -857,12 +824,26 @@ void mParticle::UpdateRKPMMarkerPositions()
     if (!do_RKPM) return;
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(particle_kernels.size() == 1, "RKPM translation currently supports exactly one particle.");
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(LargrangianMarker.size() == rkpm_reference_offsets.size(), "Marker position vector length should be equal to offset vector");
-    RealVect center = particle_kernels[0].location;
+    const auto periodic = dibm::periodicity();
+    const RealVect center = periodic.wrap(particle_kernels[0].location);
     const auto q = particle_kernels[0].orientation;
+    const auto& gm = mContainer->GetParGDB()->Geom(LOCAL_LEVEL);
+    const auto rlo = gm.ProbLoArrayInParticleReal();
+    const auto rhi = gm.ProbHiArrayInParticleReal();
     for (int i=0; i<LargrangianMarker.size(); i++)
     {
         RealVect rotated_offset = afterRotation(q, rkpm_reference_offsets[i]);
-        LargrangianMarker[i] = center + rotated_offset;
+        // Redistribute enforces AMReX's roundoff bounds, which can be a few
+        // ulps tighter than [ProbLo, ProbHi). Send the identical representable
+        // position to MPMD so a stencil cannot end up on the opposite face.
+        auto marker = periodic.wrap(center + rotated_offset);
+        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+            if (periodic.isPeriodic(d)) {
+                const auto x = static_cast<ParticleReal>(marker[d]);
+                marker[d] = amrex::max(rlo[d], amrex::min(x, rhi[d]));
+            }
+        }
+        LargrangianMarker[i] = marker;
     }
     d_rkpm_marker_positions.resize(LargrangianMarker.size());
     Gpu::copy(Gpu::hostToDevice, LargrangianMarker.begin(), LargrangianMarker.end(), d_rkpm_marker_positions.begin());
@@ -960,10 +941,9 @@ void mParticle::syncKernelsToDevice ()
 void mParticle::UpdateLagrangianMarker() {
     BL_PROFILE("mParticle::UpdateLagrangianMarker");
     if (verbose) Print() << "\tmParticle::UpdateLagrangianMarker\n";
+    const auto periodic = dibm::periodicity();
     // update lagrangian marker attributions
     for (mParIter pti(*mContainer, LOCAL_LEVEL); pti.isValid(); ++pti) {
-        const Box& box = pti.validbox();
-
         auto* particles = pti.GetArrayOfStructs().data();
         const Long np = pti.numParticles();
         auto* attri = pti.GetAttribs().data();
@@ -1005,6 +985,9 @@ void mParticle::UpdateLagrangianMarker() {
                         particles[i].pos(1) = location[1] + radius * std::sin(thetaK[ia]) * std::sin(phiK[ia]);
                         particles[i].pos(2) = location[2] + radius * std::cos(thetaK[ia]);
                     }
+                    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                        particles[i].pos(d) = periodic.wrap(particles[i].pos(d), d);
+                    }
                 }
                 else {
                     const auto m_id = particles[i].id();
@@ -1038,15 +1021,15 @@ void mParticle::UpdateLagrangianMarker() {
     }
 }
 
-// True (and remembers the current centres) if any particle centre differs from
-// the centres at the previous redistribute, or if there has been none yet.
+// Remember the last rigid pose. A prescribed surface can move at fixed pose.
 bool mParticle::MarkersNeedRedistribute()
 {
     const int nk = static_cast<int>(particle_kernels.size());
     bool moved = (static_cast<int>(m_redistributed_loc.size()) != nk);
     for (int k = 0; !moved && k < nk; ++k) {
-        moved = (particle_kernels[k].location != m_redistributed_loc[k]) || 
-                (do_RKPM && (particle_kernels[k].orientation[0] != m_redistributed_orientation[k][0] || 
+        moved = is_prescribed_fin(particle_kernels[k].geometry_type) ||
+                (particle_kernels[k].location != m_redistributed_loc[k]) ||
+                (do_RKPM && (particle_kernels[k].orientation[0] != m_redistributed_orientation[k][0] ||
                  particle_kernels[k].orientation[1] != m_redistributed_orientation[k][1] ||
                  particle_kernels[k].orientation[2] != m_redistributed_orientation[k][2] ||
                  particle_kernels[k].orientation[3] != m_redistributed_orientation[k][3]));
@@ -1068,22 +1051,18 @@ bool mParticle::MarkersNeedRedistribute()
 
 template <typename P = Particle<num_Real, num_Int>>
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-void VelocityInterpolation_cir(int p_iter, P const& p, ParticleReal& Up, ParticleReal& Vp, ParticleReal& Wp,
+void VelocityInterpolation_cir(P const& p, ParticleReal& Up, ParticleReal& Vp, ParticleReal& Wp,
                                Array4<Real const> const& E, int EulerVIndex,
-                               const int *lo, const int *hi,
+                               IntVect const& cell,
                                GpuArray<Real, AMREX_SPACEDIM> const& plo,
                                GpuArray<Real, AMREX_SPACEDIM> const& dx,
                                int type)
 {
     const Real d = AMREX_D_TERM(dx[0], *dx[1], *dx[2]);
 
-    const Real lx = (p.pos(0) - plo[0]) / dx[0]; // x
-    const Real ly = (p.pos(1) - plo[1]) / dx[1]; // y
-    const Real lz = (p.pos(2) - plo[2]) / dx[2]; // z
-
-    const int i = static_cast<int>(Math::floor(lx)); // i
-    const int j = static_cast<int>(Math::floor(ly)); // j
-    const int k = static_cast<int>(Math::floor(lz)); // k
+    // Use the same containing cell as AMReX redistribution. Leave neighbors
+    // in its local image so the delta distances also work across a seam.
+    const int i = cell[0], j = cell[1], k = cell[2];
 
     Up = 0;
     Vp = 0;
@@ -1155,21 +1134,17 @@ void mParticle::VelocityInterpolation(MultiFab &EulerVel,
     const auto& gm = mContainer->GetParGDB()->Geom(LOCAL_LEVEL);
     auto plo = gm.ProbLoArray();
     auto dx = gm.CellSizeArray();
-    // attention
-    // velocity ghost cells will be up-to-date
+    const auto dxinv = gm.InvCellSizeArray();
+    // Required before the first interpolation and after every IB correction.
     EulerVel.FillBoundary(ParticleProperties::euler_velocity_index, 3, gm.periodicity());
 
     const int EulerVelocityIndex = ParticleProperties::euler_velocity_index;
 
     for(mParIter pti(*mContainer, LOCAL_LEVEL); pti.isValid(); ++pti){
 
-        const Box& box = pti.validbox();
-
         auto& particles = pti.GetArrayOfStructs();
         const auto *p_ptr = particles.data();
         const Long np = pti.numParticles();
-        const auto& ids = pti.GetIDs().data();
-
         auto& attri = pti.GetAttribs();
         auto* Up = attri[P_ATTR_REAL::U_Marker].data();
         auto* Vp = attri[P_ATTR_REAL::V_Marker].data();
@@ -1188,7 +1163,8 @@ void mParticle::VelocityInterpolation(MultiFab &EulerVel,
         }else {
             ParallelFor(np,
                 [=] AMREX_GPU_DEVICE (const int i) noexcept{
-                VelocityInterpolation_cir(i, p_ptr[i], Up[i], Vp[i], Wp[i], E, EulerVelocityIndex, box.loVect(), box.hiVect(), plo, dx, type);
+                const IntVect cell = amrex::getParticleCell(p_ptr[i], plo, dxinv);
+                VelocityInterpolation_cir(p_ptr[i], Up[i], Vp[i], Wp[i], E, EulerVelocityIndex, cell, plo, dx, type);
             });
         }
     }
@@ -1200,6 +1176,7 @@ void mParticle::ComputeLagrangianForce(Real dt)
 {
     BL_PROFILE("mParticle::ComputeLagrangianForce");
     if (verbose) Print() << "\tmParticle::ComputeLagrangianForce\n";
+    const auto periodic = dibm::periodicity();
 
     for(mParIter pti( *mContainer, LOCAL_LEVEL); pti.isValid(); ++pti){
         const Long np = pti.numParticles();
@@ -1223,9 +1200,6 @@ void mParticle::ComputeLagrangianForce(Real dt)
             const Real Ub = p.velocity[0];
             const Real Vb = p.velocity[1];
             const Real Wb = p.velocity[2];
-            const Real Px = p.location[0];
-            const Real Py = p.location[1];
-            const Real Pz = p.location[2];
             Real target_u = Ub;
             Real target_v = Vb;
             Real target_w = Wb;
@@ -1236,10 +1210,9 @@ void mParticle::ComputeLagrangianForce(Real dt)
                 target_v = state.v;
                 target_w = state.w;
             } else {
+                const RealVect marker(p_ptr[i].pos(0), p_ptr[i].pos(1), p_ptr[i].pos(2));
                 const auto rotational_velocity = p.omega.crossProduct(
-                    RealVect(p_ptr[i].pos(0) - Px,
-                             p_ptr[i].pos(1) - Py,
-                             p_ptr[i].pos(2) - Pz));
+                    periodic.displacement(marker, p.location));
                 target_u += rotational_velocity[0];
                 target_v += rotational_velocity[1];
                 target_w += rotational_velocity[2];
@@ -1256,9 +1229,8 @@ void mParticle::ComputeLagrangianForce(Real dt)
 template <typename P>
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 void ForceSpreading_cic (P const& p,
-                         Real Px,
-                         Real Py,
-                         Real Pz,
+                         RealVect const& arm,
+                         IntVect const& cell,
                          ParticleReal& fxP,
                          ParticleReal& fyP,
                          ParticleReal& fzP,
@@ -1272,19 +1244,11 @@ void ForceSpreading_cic (P const& p,
                          GpuArray<Real,AMREX_SPACEDIM> const& dx,
                          int type)
 {
-    //const Real d = AMREX_D_TERM(dx[0], *dx[1], *dx[2]);
-    //plo to ii jj kk
-    Real lx = (p.pos(0) - plo[0]) / dx[0];
-    Real ly = (p.pos(1) - plo[1]) / dx[1];
-    Real lz = (p.pos(2) - plo[2]) / dx[2];
-
-    int i = static_cast<int>(Math::floor(lx));
-    int j = static_cast<int>(Math::floor(ly));
-    int k = static_cast<int>(Math::floor(lz));
+    const int i = cell[0], j = cell[1], k = cell[2];
     fxP *= dv;
     fyP *= dv;
     fzP *= dv;
-    RealVect moment = RealVect((p.pos(0) - Px), (p.pos(1) - Py), (p.pos(2) - Pz)).crossProduct(RealVect(fxP, fyP, fzP));
+    const RealVect moment = arm.crossProduct(RealVect(fxP, fyP, fzP));
     mxP = moment[0];
     myP = moment[1];
     mzP = moment[2];
@@ -1308,13 +1272,9 @@ void ForceSpreading_cic (P const& p,
     }
 }
 
-template<typename P>
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 void ForceSpreadingRKPM_cir(
-    P p,
-    Real Px,
-    Real Py,
-    Real Pz,
+    RealVect const& arm,
     ParticleReal& fxP,
     ParticleReal& fyP,
     ParticleReal& fzP,
@@ -1324,12 +1284,10 @@ void ForceSpreadingRKPM_cir(
     MAP_INFO const* rkpm_data,
     Real dv,
     Array4<Real> const &E,
-    GpuArray<Real,AMREX_SPACEDIM> const& plo,
     GpuArray<Real,AMREX_SPACEDIM> const& dx,
     int EulerForceIndex,
     int stencil_size)
 {
-    amrex::ignore_unused(plo);
     const Real cellvol = AMREX_D_TERM(dx[0], *dx[1], *dx[2]);
 
     const Real sx = fxP * dv;
@@ -1339,8 +1297,7 @@ void ForceSpreadingRKPM_cir(
     fxP = sx * cellvol;
     fyP = sy * cellvol;
     fzP = sz * cellvol;
-    RealVect moment = RealVect(Real(p.pos(0) - Px), Real(p.pos(1) - Py), Real(p.pos(2) - Pz)).crossProduct(
-                      RealVect(Real(fxP), Real(fyP), Real(fzP)));
+    const RealVect moment = arm.crossProduct(RealVect(fxP, fyP, fzP));
     mxP = moment[0];
     myP = moment[1];
     mzP = moment[2];
@@ -1368,7 +1325,9 @@ void mParticle::ForceSpreading(MultiFab & EulerForce,
     if (verbose) Print() << "\tmParticle::ForceSpreading\n";
     const auto& gm = mContainer->GetParGDB()->Geom(LOCAL_LEVEL);
     auto plo = gm.ProbLoArray();
-    auto dxi = gm.CellSizeArray();
+    const auto dx = gm.CellSizeArray();
+    const auto dxinv = gm.InvCellSizeArray();
+    const auto periodic = dibm::periodicity();
     for(mParIter pti(*mContainer, LOCAL_LEVEL); pti.isValid(); ++pti){
         const Long np = pti.numParticles();
         const auto& particles = pti.GetArrayOfStructs();
@@ -1394,27 +1353,34 @@ void mParticle::ForceSpreading(MultiFab & EulerForce,
             [=] AMREX_GPU_DEVICE (const int i) noexcept{
                 const auto p_id = p_ptr[i].id() - 1; // lagrangian marker's id
                 const auto id = ids[i];  // particle's id
-                auto loc_ptr = ps[id].location;
+                const RealVect marker(p_ptr[i].pos(0), p_ptr[i].pos(1), p_ptr[i].pos(2));
+                const RealVect arm = periodic.displacement(marker, ps[id].location);
                 auto dv = rkpm_ptr[p_id * STENCIL].eps;
-                ForceSpreadingRKPM_cir(p_ptr[i], loc_ptr[0], loc_ptr[1], loc_ptr[2],
+                ForceSpreadingRKPM_cir(arm,
                                 fxP_ptr[i], fyP_ptr[i], fzP_ptr[i],
                                 mxP_ptr[i], myP_ptr[i], mzP_ptr[i],
-                                rkpm_ptr + p_id * STENCIL, dv, Uarray, plo, dxi, force_index, STENCIL);
+                                rkpm_ptr + p_id * STENCIL, dv, Uarray, dx, force_index, STENCIL);
             });
         }else {
             ParallelFor(np,
             [=] AMREX_GPU_DEVICE (const int i) noexcept{
                 const auto id = ids[i];
-                auto loc_ptr = ps[id].location;
+                const RealVect marker(p_ptr[i].pos(0), p_ptr[i].pos(1), p_ptr[i].pos(2));
+                const IntVect cell = amrex::getParticleCell(p_ptr[i], plo, dxinv);
                 auto dv = ps[id].dv;
+                RealVect arm;
                 if (is_prescribed_fin(ps[id].geometry_type)) {
                     const auto state = evaluate_fin_marker(ps[id], p_ptr[i].id());
                     dv *= state.quadrature_scale;
+                    // A prescribed fin is anchored at its root, not its centre.
+                    arm = RealVect(state.x, state.y, state.z) - ps[id].location;
+                } else {
+                    arm = periodic.displacement(marker, ps[id].location);
                 }
-                ForceSpreading_cic(p_ptr[i], loc_ptr[0], loc_ptr[1], loc_ptr[2],
+                ForceSpreading_cic(p_ptr[i], arm, cell,
                                    fxP_ptr[i], fyP_ptr[i], fzP_ptr[i],
                                    mxP_ptr[i], myP_ptr[i], mzP_ptr[i],
-                                   Uarray, force_index, dv, plo, dxi, type);
+                                   Uarray, force_index, dv, plo, dx, type);
             });
         }
     }
@@ -1548,7 +1514,7 @@ void mParticle::VelocityCorrection(MultiFab &Euler, MultiFab &EulerForce, Real d
 // pvf_method = 0 : reference implementation. For every particle the nodal level
 // set and the pvf are evaluated on the whole domain, the momentum sums are
 // reduced over the whole domain, and one set of MPI collectives is issued per
-// particle. Cost per step ~ N_particle x domain.
+// particle.
 void mParticle::UpdateParticlesReference(int iStep,
                                          const MultiFab& Euler_old,
                                          const MultiFab& Euler,
@@ -1580,21 +1546,21 @@ void mParticle::UpdateParticlesReference(int iStep,
 
         while (loop > 0 && iStep > ParticleProperties::start_step) {
 
-                kernel.sum_u_new.scale(0.0);
-                kernel.sum_u_old.scale(0.0);
-                // sum U
-                CalculateSumU_cir(kernel.sum_u_new, Euler, pvf, ParticleProperties::euler_velocity_index);
-                CalculateSumU_cir(kernel.sum_u_old, Euler_old, pvf_old, ParticleProperties::euler_velocity_index);
-                ParallelAllReduce::Sum(kernel.sum_u_new.dataPtr(), 3, ParallelDescriptor::Communicator());
-                ParallelAllReduce::Sum(kernel.sum_u_old.dataPtr(), 3, ParallelDescriptor::Communicator());
+            kernel.sum_u_new.scale(0.0);
+            kernel.sum_u_old.scale(0.0);
+            // sum U
+            CalculateSumU_cir(kernel.sum_u_new, Euler, pvf, ParticleProperties::euler_velocity_index);
+            CalculateSumU_cir(kernel.sum_u_old, Euler_old, pvf_old, ParticleProperties::euler_velocity_index);
+            ParallelAllReduce::Sum(kernel.sum_u_new.dataPtr(), 3, ParallelDescriptor::Communicator());
+            ParallelAllReduce::Sum(kernel.sum_u_old.dataPtr(), 3, ParallelDescriptor::Communicator());
 
-                kernel.sum_t_new.scale(0.0);
-                kernel.sum_t_old.scale(0.0);
-                // sum T
-                CalculateSumT_cir(kernel.sum_t_new, Euler, pvf, kernel.location, ParticleProperties::euler_velocity_index);
-                CalculateSumT_cir(kernel.sum_t_old, Euler_old, pvf_old, kernel.location, ParticleProperties::euler_velocity_index);
-                ParallelAllReduce::Sum(kernel.sum_t_new.dataPtr(), 3, ParallelDescriptor::Communicator());
-                ParallelAllReduce::Sum(kernel.sum_t_old.dataPtr(), 3, ParallelDescriptor::Communicator());
+            kernel.sum_t_new.scale(0.0);
+            kernel.sum_t_old.scale(0.0);
+            // sum T
+            CalculateSumT_cir(kernel.sum_t_new, Euler, pvf, kernel.location, ParticleProperties::euler_velocity_index);
+            CalculateSumT_cir(kernel.sum_t_old, Euler_old, pvf_old, kernel.location, ParticleProperties::euler_velocity_index);
+            ParallelAllReduce::Sum(kernel.sum_t_new.dataPtr(), 3, ParallelDescriptor::Communicator());
+            ParallelAllReduce::Sum(kernel.sum_t_old.dataPtr(), 3, ParallelDescriptor::Communicator());
 
             UsePreSyncOldSums(kernel, iStep, dt);
 
@@ -1659,8 +1625,7 @@ void mParticle::CommitPreSyncSums(kernel& kern, int iStep)
     kern.presync_loc   = kern.presync_loc_next;
 }
 
-// 6DOF update of one particle from its momentum sums, IB force/moment and
-// collision force. Only the I/O rank computes; callers broadcast afterwards.
+// 6DOF update of one particle
 void mParticle::SixDOFUpdate(kernel& kernel, Real dt)
 {
     if (is_prescribed_fin(kernel.geometry_type)) return;
@@ -1742,8 +1707,7 @@ void mParticle::SixDOFUpdate(kernel& kernel, Real dt)
     kernel.orientation = advanceOrientation(q0, kernel.omega, dt);
 }
 
-// Broadcast location/velocity/omega (+ their *_old) of all particles from the
-// I/O rank in one message instead of 6 broadcasts per particle.
+// Broadcast location/velocity/omega of all particles
 void mParticle::BroadcastKernelState()
 {
     const int nk = static_cast<int>(particle_kernels.size());
@@ -1788,15 +1752,16 @@ void mParticle::BroadcastKernelState()
 
 // (particle, local grid, intersection box) list for the pvf kernels: every
 // cell of grid `grid` in `ibx` may carry a non-zero pvf of particle `kidx`
-// evaluated at loc[kidx] (and loc_old[kidx] when that differs). Cached and
-// reused as long as the centres and the grids are unchanged.
+// evaluated at loc[kidx] (and loc_old[kidx] when that differs).
 const Vector<mParticle::PvfWork>&
 mParticle::PvfWorkList(const BoxArray& ba, const DistributionMapping& dm,
                        const Vector<RealVect>& loc, const Vector<RealVect>& loc_old)
 {
+#ifndef AMREX_USE_GPU
     if (loc == m_pvf_work_loc && loc_old == m_pvf_work_loc_old && ba == m_pvf_work_ba) {
         return m_pvf_work;
     }
+#endif
     m_pvf_work.clear();
     const int myproc = ParallelDescriptor::MyProc();
     const int nk = static_cast<int>(loc.size());
@@ -1806,27 +1771,79 @@ mParticle::PvfWorkList(const BoxArray& ba, const DistributionMapping& dm,
         if (is_prescribed_fin(kern.geometry_type)) continue;
         const Real R = (kern.geometry_type == 2)
                      ? amrex::max(kern.radius, amrex::max(kern.radius2, kern.radius3)) : kern.radius;
-        Box bbox = particle_index_box(loc[k], R);
-        if (loc_old[k] != loc[k]) bbox.minBox(particle_index_box(loc_old[k], R));
-        for (auto const& is : ba.intersections(bbox)) {
-            if (dm[is.first] == myproc) m_pvf_work.push_back({k, is.first, is.second});
+        auto const& periodic = dibm::periodicity();
+        const auto centre = periodic.wrap(loc[k]);
+        Box bbox = particle_index_box(centre, R);
+        // Keep the two poses in a common image until after taking their union.
+        if (loc_old[k] != loc[k]) {
+            bbox.minBox(particle_index_box(centre + (loc_old[k] - loc[k]), R));
         }
+        periodic.forEachImage(bbox, [&] (Box const& part) {
+            for (auto const& is : ba.intersections(part)) {
+                if (dm[is.first] == myproc) m_pvf_work.push_back({k, is.first, is.second});
+            }
+        });
     }
+#ifndef AMREX_USE_GPU
     m_pvf_work_loc = loc;
     m_pvf_work_loc_old = loc_old;
     m_pvf_work_ba = ba;
+#endif
     return m_pvf_work;
 }
+
+namespace {
+// One local particle/grid intersection
+struct PvfTask {
+    int particle, fab;
+    RealVect centre, entry;
+    GpuArray<Real,4> orientation, entry_orientation;
+    Real a, b, c;
+    int geometry;
+    bool same_pose;
+#ifdef AMREX_USE_GPU
+    BoxIndexer cells;
+#else
+    Box cells;
+#endif
+};
+
+struct PvfBatch {
+    Vector<PvfTask> tasks;
+#ifdef AMREX_USE_GPU
+    std::optional<Gpu::AsyncArray<PvfTask>> device;
+#endif
+
+    template <typename F>
+    void forEachCell (F const& f) const
+    {
+#ifdef AMREX_USE_GPU
+        constexpr int threads = 256;
+        auto const* jobs = device->data();
+        // One block per intersection. Stride over boxes larger than a block.
+        ParallelFor<threads>(Long(tasks.size()) * threads, [=] AMREX_GPU_DEVICE (Long tid) noexcept {
+            auto const& task = jobs[tid / threads];
+            for (Long n = tid % threads; n < task.cells.numPts(); n += threads) {
+                const auto iv = task.cells(n);
+                f(task, iv.x, iv.y, iv.z);
+            }
+        });
+#else
+        for (auto const& task : tasks) {
+            ParallelFor(task.cells, [&] (int i, int j, int k) noexcept { f(task, i, j, k); });
+        }
+#endif
+    }
+};
+} // namespace
 
 // pvf_method = 1 : same numerics as UpdateParticlesReference(), but
 //  * every particle only touches the cells of its own bounding box (pvf is
 //    exactly zero elsewhere), phi_nodal / pvf_old are never materialised, and
-//    the pvf evaluation and the momentum sums are fused into one small kernel
-//    per (particle, box) pair;
+//    the pvf evaluation and the momentum sums are fused. On GPUs, each
+//    pass batches all local particle/box intersections into a single launch;
 //  * all MPI traffic of one 6DOF iteration is one packed all-reduce (12 sums
 //    per particle) plus one packed broadcast of the particle state.
-// The per-step cost is therefore ~ (local particles) x (cells per particle)
-// instead of N_particle x domain, which is what weak scaling needs.
 void mParticle::UpdateParticlesFused(int iStep,
                                      const MultiFab& Euler_old,
                                      const MultiFab& Euler,
@@ -1859,6 +1876,28 @@ void mParticle::UpdateParticlesFused(int iStep,
         q_pvf[k] = particle_kernels[k].orientation;
     }
 
+    const auto periodic = dibm::periodicity();
+    PvfBatch batch;
+    auto prepare_batch = [&] (const MultiFab& grid, const Vector<RealVect>& old_centres) {
+        auto const& work = PvfWorkList(grid.boxArray(), grid.DistributionMap(), loc_pvf, old_centres);
+        batch.tasks.clear();
+        batch.tasks.reserve(work.size());
+        for (auto const& w : work) {
+            const int k = w.kidx;
+            auto const& p = particle_kernels[k];
+            auto const& q = q_pvf[k];
+            auto const& qe = q_entry[k];
+            const bool same = loc_pvf[k] == loc_entry[k] && q[0] == qe[0] && q[1] == qe[1]
+                           && q[2] == qe[2] && q[3] == qe[3];
+            batch.tasks.push_back({k, grid.localindex(w.grid), periodic.wrap(loc_pvf[k]),
+                                   periodic.wrap(loc_entry[k]), q, qe,
+                                   p.radius, p.radius2, p.radius3, p.geometry_type, same, w.ibx});
+        }
+#ifdef AMREX_USE_GPU
+        batch.device.emplace(batch.tasks.data(), batch.tasks.size());
+#endif
+    };
+
     // 12 partial sums per particle: sum_u_new, sum_u_old, sum_t_new, sum_t_old
     constexpr int NS = 12;
     Gpu::DeviceVector<Real> d_sums(NS * nk);
@@ -1866,74 +1905,68 @@ void mParticle::UpdateParticlesFused(int iStep,
     Real* const d_sums_ptr = d_sums.data();
 
     BL_PROFILE_VAR("UpdateParticles::phi_pvf_per_particle", blp_phipvf);
-    int loop = ParticleProperties::loop_solid;
-    while (loop > 0 && iStep > ParticleProperties::start_step) {
+    pvf.setVal(0.0);
+    const auto values = pvf.arrays();
+    int loop = iStep > ParticleProperties::start_step ? ParticleProperties::loop_solid : 0;
+    const bool fuse_pvf = loop > 0 && isMFIterSafe(Euler, pvf);
+    while (loop > 0) {
 
-        // ---- local sums on the GPU: one small kernel per (particle, box) ----
+        // ---- local momentum and angular momentum sums ----
         BL_PROFILE_VAR("UpdateParticles::pvf_sums_local", blp_local);
         ParallelFor(NS * nk, [=] AMREX_GPU_DEVICE (int i) noexcept { d_sums_ptr[i] = 0.0; });
 
-        for (int kidx = 0; kidx < nk; ++kidx) 
-        {
+        for (int kidx = 0; kidx < nk; ++kidx) {
             loc_pvf[kidx] = particle_kernels[kidx].location;
             q_pvf[kidx] = particle_kernels[kidx].orientation;
         }
-        // (particle, local grid, intersection box) triples of this rank only:
-        // no MFIter per particle, and nothing at all for particles that live
-        // on other ranks, so the host cost is ~ local particles, not N_total.
-        auto const& work = PvfWorkList(Euler.boxArray(), Euler.DistributionMap(), loc_pvf, loc_entry);
-        for (auto const& w : work) {
-            const int kidx = w.kidx;
-            const auto q_c = q_pvf[kidx];
-            const auto q_e = q_entry[kidx];
-            auto const& kern = particle_kernels[kidx];
-            const RealVect loc_c = kern.location;   // current pvf and torque arm
-            const RealVect loc_e = loc_entry[kidx]; // "old" pvf
-            const bool same_pose = (loc_c == loc_e) && (q_e[0] == q_c[0]
-                                                    && q_e[1] == q_c[1]
-                                                    && q_e[2] == q_c[2]
-                                                    && q_e[3] == q_c[3]);
-            const Real a = kern.radius;
-            const Real b = kern.radius2;
-            const Real c = kern.radius3;
-            const int  gtype = kern.geometry_type;
-            Real* const sums = d_sums_ptr + NS * kidx;
-            {
-                const Box ibx = w.ibx;
-                auto const& En = Euler.const_array(w.grid);
-                auto const& Eo = Euler_old.const_array(w.grid);
-                ParallelFor(ibx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-                {
-                    const Real pvf_c = cell_pvf_at(i, j, k, dx, plo, loc_c[0], loc_c[1], loc_c[2], a, b, c, gtype, q_c);
-                    const Real pvf_e = same_pose ? pvf_c
-                                     : cell_pvf_at(i, j, k, dx, plo, loc_e[0], loc_e[1], loc_e[2], a, b, c, gtype, q_e);
-                    if (pvf_c == 0.0 && pvf_e == 0.0) return;
+        prepare_batch(Euler, loc_entry);
+        const auto un = Euler.const_arrays();
+        const auto uo = Euler_old.const_arrays();
+        // Match the reference PVF at the last evaluation, before the final 6DOF update.
+        const bool write_pvf = fuse_pvf && loop == 1;
+        batch.forEachCell([=] AMREX_GPU_DEVICE (PvfTask const& t, int i, int j, int k) noexcept {
+            auto const& loc = t.centre;
+            auto const& old = t.entry;
+            const Real pvf_c = cell_pvf_at(i, j, k, dx, plo, periodic, loc,
+                                           t.a, t.b, t.c, t.geometry, t.orientation);
+            const Real pvf_e = t.same_pose ? pvf_c
+                : cell_pvf_at(i, j, k, dx, plo, periodic, old,
+                              t.a, t.b, t.c, t.geometry, t.entry_orientation);
+            if (pvf_c == 0.0 && pvf_e == 0.0) return;
 
-                    // same expressions as CalculateSumU_cir / CalculateSumT_cir
-                    Real x = plo[0] + i*dx[0] + 0.5*dx[0];
-                    Real y = plo[1] + j*dx[1] + 0.5*dx[1];
-                    Real z = plo[2] + k*dx[2] + 0.5*dx[2];
-                    const RealVect r(x - loc_c[0], y - loc_c[1], z - loc_c[2]);
-                    const RealVect vn(En(i,j,k,vidx), En(i,j,k,vidx+1), En(i,j,k,vidx+2));
-                    const RealVect vo(Eo(i,j,k,vidx), Eo(i,j,k,vidx+1), Eo(i,j,k,vidx+2));
-                    const RealVect tn = r.crossProduct(vn);
-                    const RealVect to = r.crossProduct(vo);
-
-                    Gpu::Atomic::AddNoRet(sums + 0,  vn[0] * dvol * pvf_c);
-                    Gpu::Atomic::AddNoRet(sums + 1,  vn[1] * dvol * pvf_c);
-                    Gpu::Atomic::AddNoRet(sums + 2,  vn[2] * dvol * pvf_c);
-                    Gpu::Atomic::AddNoRet(sums + 3,  vo[0] * dvol * pvf_e);
-                    Gpu::Atomic::AddNoRet(sums + 4,  vo[1] * dvol * pvf_e);
-                    Gpu::Atomic::AddNoRet(sums + 5,  vo[2] * dvol * pvf_e);
-                    Gpu::Atomic::AddNoRet(sums + 6,  tn[0] * dvol * pvf_c);
-                    Gpu::Atomic::AddNoRet(sums + 7,  tn[1] * dvol * pvf_c);
-                    Gpu::Atomic::AddNoRet(sums + 8,  tn[2] * dvol * pvf_c);
-                    Gpu::Atomic::AddNoRet(sums + 9,  to[0] * dvol * pvf_e);
-                    Gpu::Atomic::AddNoRet(sums + 10, to[1] * dvol * pvf_e);
-                    Gpu::Atomic::AddNoRet(sums + 11, to[2] * dvol * pvf_e);
-                });
+            // Different particles can contribute to the same cell.
+            if (write_pvf && pvf_c != 0.0) {
+                Gpu::Atomic::AddNoRet(&values[t.fab](i,j,k), pvf_c);
             }
-        }
+
+            auto const& En = un[t.fab];
+            auto const& Eo = uo[t.fab];
+            Real* const sums = d_sums_ptr + NS * t.particle;
+            // same expressions as CalculateSumU_cir / CalculateSumT_cir
+            Real x = plo[0] + i*dx[0] + 0.5*dx[0];
+            Real y = plo[1] + j*dx[1] + 0.5*dx[1];
+            Real z = plo[2] + k*dx[2] + 0.5*dx[2];
+            // Both angular momenta use the current torque origin. The centre
+            // remains continuous for the later pre-sync change of origin.
+            const auto r = periodic.displacement(RealVect(x, y, z), loc);
+            const RealVect vn(En(i,j,k,vidx), En(i,j,k,vidx+1), En(i,j,k,vidx+2));
+            const RealVect vo(Eo(i,j,k,vidx), Eo(i,j,k,vidx+1), Eo(i,j,k,vidx+2));
+            const RealVect tn = r.crossProduct(vn);
+            const RealVect to = r.crossProduct(vo);
+
+            Gpu::Atomic::AddNoRet(sums + 0,  vn[0] * dvol * pvf_c);
+            Gpu::Atomic::AddNoRet(sums + 1,  vn[1] * dvol * pvf_c);
+            Gpu::Atomic::AddNoRet(sums + 2,  vn[2] * dvol * pvf_c);
+            Gpu::Atomic::AddNoRet(sums + 3,  vo[0] * dvol * pvf_e);
+            Gpu::Atomic::AddNoRet(sums + 4,  vo[1] * dvol * pvf_e);
+            Gpu::Atomic::AddNoRet(sums + 5,  vo[2] * dvol * pvf_e);
+            Gpu::Atomic::AddNoRet(sums + 6,  tn[0] * dvol * pvf_c);
+            Gpu::Atomic::AddNoRet(sums + 7,  tn[1] * dvol * pvf_c);
+            Gpu::Atomic::AddNoRet(sums + 8,  tn[2] * dvol * pvf_c);
+            Gpu::Atomic::AddNoRet(sums + 9,  to[0] * dvol * pvf_e);
+            Gpu::Atomic::AddNoRet(sums + 10, to[1] * dvol * pvf_e);
+            Gpu::Atomic::AddNoRet(sums + 11, to[2] * dvol * pvf_e);
+        });
         BL_PROFILE_VAR_STOP(blp_local);
 
         // ---- one packed all-reduce, 6DOF on the I/O rank, one packed broadcast ----
@@ -1964,26 +1997,18 @@ void mParticle::UpdateParticlesFused(int iStep,
         RecordOldValue(kern);
     }
 
-    // ---- pvf of all particles: accumulate in particle order, valid cells only,
-    //      ghost cells stay zero (as in the reference path) ----
-    BL_PROFILE_VAR("UpdateParticles::pvf_accumulate", blp_acc);
-    pvf.setVal(0.0);
-    auto const& work_acc = PvfWorkList(pvf.boxArray(), pvf.DistributionMap(), loc_pvf, loc_pvf);
-    for (auto const& w : work_acc) {
-        auto const& kern = particle_kernels[w.kidx];
-        const RealVect loc = loc_pvf[w.kidx];
-        const auto q = q_pvf[w.kidx];
-        const Real a = kern.radius;
-        const Real b = kern.radius2;
-        const Real c = kern.radius3;
-        const int  gtype = kern.geometry_type;
-        auto const& pv = pvf.array(w.grid);
-        ParallelFor(w.ibx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-        {
-            pv(i,j,k) += cell_pvf_at(i, j, k, dx, plo, loc[0], loc[1], loc[2], a, b, c, gtype, q);
+    // Skipped iterations or incompatible FAB indices require a separate PVF pass.
+    if (!fuse_pvf) {
+        BL_PROFILE_VAR("UpdateParticles::pvf_accumulate", blp_acc);
+        prepare_batch(pvf, loc_pvf);
+        batch.forEachCell([=] AMREX_GPU_DEVICE (PvfTask const& t, int i, int j, int k) noexcept {
+            auto const& loc = t.centre;
+            const Real value = cell_pvf_at(i, j, k, dx, plo, periodic, loc,
+                                           t.a, t.b, t.c, t.geometry, t.orientation);
+            if (value != 0.0) Gpu::Atomic::AddNoRet(&values[t.fab](i,j,k), value);
         });
+        BL_PROFILE_VAR_STOP(blp_acc);
     }
-    BL_PROFILE_VAR_STOP(blp_acc);
     BL_PROFILE_VAR_STOP(blp_phipvf);
 }
 
@@ -2014,10 +2039,10 @@ void mParticle::UpdateParticles(int iStep,
                            ? " : bounding-box fused pvf/sums + packed MPI in use\n"
                            : " : reference per-particle whole-domain pvf in use\n");
     }
-    if (ParticleProperties::pvf_method == 1) {
-        UpdateParticlesFused(iStep, Euler_old, Euler, pvf, dt);
-    } else {
+    if (ParticleProperties::pvf_method == 0) {
         UpdateParticlesReference(iStep, Euler_old, Euler, phi_nodal, pvf, dt);
+    } else {
+        UpdateParticlesFused(iStep, Euler_old, Euler, pvf, dt);
     }
 
     BL_PROFILE_VAR("UpdateParticles::print", blp_print);
@@ -2355,23 +2380,24 @@ void Particles::create_particles(const Geometry &gm,
         particle->m_redistributed_orientation.clear();
     }
     particle->mContainer = new mParticleContainer(gm, dm, ba);
+    // The same BoxArray can have a new rank assignment after a regrid.
+    particle->m_pvf_work_loc.clear();
+    // On restart/regrid the last saved marker positions need not correspond
+    // to the current centre and orientation. Populate only the current image.
+    particle->UpdateRKPMMarkerPositions();
+    const auto periodic = dibm::periodicity();
 
     //get particle tile
     std::pair<int, int> key{0,0};
     auto& particleTileTmp = particle->mContainer->GetParticles(0)[key];
     //insert particle's markers
     BL_PROFILE_VAR("create_particles::push_back_markers", blp_push);
-    // The container's tiles live in device memory: every push_back there is a
-    // one-element device fill + stream synchronisation (~10 us), i.e. tens of
-    // seconds for 1e5 markers x 11 attributes. Build the markers in a pinned
-    // host tile instead and move them to the device with one copyParticles().
     using HostTile = amrex::ParticleTile<mParticleContainer::ParticleType, num_Real, num_Int, amrex::PinnedArenaAllocator>;
     HostTile host_tile;
     host_tile.define(0, 0);
     // Every rank walks the full particle list (so ids and start_id are the same
     // everywhere) but only inserts the markers of the particles whose centre
-    // lies in one of its own grids. This keeps the initial Redistribute from
-    // having to ship every marker out of rank 0 (~1 s per 1e5 markers).
+    // lies in one of its own grids after periodic wrapping.
     const auto dxinv = gm.InvCellSizeArray();
     const auto plo   = gm.ProbLoArray();
     const int myproc = ParallelDescriptor::MyProc();
@@ -2395,7 +2421,8 @@ void Particles::create_particles(const Geometry &gm,
             }else {
                 cur_p.start_id = marker_index;
             }
-            if (!owns_centre(cur_p.location)) {
+            const RealVect centre = periodic.wrap(cur_p.location);
+            if (!owns_centre(centre)) {
                 marker_index += cur_p.ml;   // keep the global id numbering identical on all ranks
                 continue;
             }
@@ -2404,15 +2431,9 @@ void Particles::create_particles(const Geometry &gm,
                 mParticleContainer::ParticleType markerP;
                 markerP.id() = ++marker_index;
                 markerP.cpu() = ParallelDescriptor::MyProc();
-                markerP.pos(0) = cur_p.location[0];
-                markerP.pos(1) = cur_p.location[1];
-                markerP.pos(2) = cur_p.location[2];
-                if (particle->do_RKPM) {
-                    auto pos = particle->GetPositionOfMarker(i + cur_p.start_id);
-                    markerP.pos(0) = pos[0];
-                    markerP.pos(1) = pos[1];
-                    markerP.pos(2) = pos[2];
-                }
+                const RealVect pos = particle->do_RKPM
+                    ? particle->GetPositionOfMarker(i + cur_p.start_id) : centre;
+                for (int d = 0; d < AMREX_SPACEDIM; ++d) markerP.pos(d) = pos[d];
 
                 std::array<ParticleReal, num_Real> Marker_attr{};
                 Marker_attr[U_Marker] = 0.0;
@@ -2444,9 +2465,7 @@ void Particles::create_particles(const Geometry &gm,
     // A new container (initial grids, every regrid) holds the non-RKPM markers
     // at the particle centre until the next UpdateLagrangianMarker() moves them
     // to the surface. That call only redistributes when a centre has moved, so
-    // forget the centres it remembered: otherwise, after a regrid, markers sit
-    // in the box of the centre while their stencil writes go elsewhere (heap
-    // corruption, segfault at the step after the regrid on max_level > 0).
+    // forget the centres it remembered
     particle->m_redistributed_loc.clear();
 
     ParticleProperties::plo = gm.ProbLoArray();

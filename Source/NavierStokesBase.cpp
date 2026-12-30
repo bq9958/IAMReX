@@ -24,6 +24,11 @@
 #ifdef AMREX_PARTICLES
 #ifdef PARTICLE_PARALLEL
 #include "DiffusedIB_Parallel.H"
+#include "DIBMPeriodicity.H"
+#include <algorithm>
+#include <cmath>
+#include <optional>
+#include <sstream>
 #else
 #include "DiffusedIB.H"
 #endif
@@ -42,6 +47,40 @@
 
 
 using namespace amrex;
+
+#if defined(AMREX_PARTICLES) && defined(PARTICLE_PARALLEL)
+namespace {
+std::optional<Real> particle_stop_x;
+
+// Only used by the single-particle stop_x case. The conservative
+// PVF box includes one cell beyond every possible marker in each direction,
+// so it also encloses all 3x3x3 RKPM stencils for the rotated ellipsoid.
+Real checked_particle_x (const Geometry& gm, const BoxArray& ba)
+{
+    auto const* particles = Particles::get_particles();
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(particles && particles->particle_kernels.size() == 1,
+        "stop_x requires a single particle on the finest grid");
+    auto const& p = particles->particle_kernels.front();
+    auto const& periodic = dibm::periodicity();
+    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+        if (!std::isfinite(p.location[d]) || (!periodic.isPeriodic(d) &&
+            (p.location[d] < gm.ProbLo(d) || p.location[d] >= gm.ProbHi(d)))) {
+            amrex::Abort("stop_x: particle centre outside the physical domain");
+        }
+    }
+    const Real radius = std::max({p.radius, p.radius2, p.radius3});
+    const Box support = particle_index_box(periodic.wrap(p.location), radius);
+    periodic.forEachImage(support, [&] (Box const& part) {
+        if (gm.Domain().contains(part) && ba.contains(part, true)) return;
+        std::ostringstream msg;
+        msg << "stop_x: PVF/RKPM support " << part << " at x=" << p.location[0]
+            << " leaves the " << (gm.Domain().contains(part) ? "finest-level grids" : "physical domain");
+        amrex::Abort(msg.str());
+    });
+    return p.location[0];
+}
+}
+#endif
 
 //
 // Set external dirichlet BC to zero
@@ -124,6 +163,7 @@ int  NavierStokesBase::sum_interval       = -1;
 int  NavierStokesBase::radius_grow = 1;
 int  NavierStokesBase::verbose     = 0;
 Real NavierStokesBase::gravity     = 0.0;
+Real NavierStokesBase::poiseuille_force = 0.0;
 int  NavierStokesBase::NUM_SCALARS = 0;
 int  NavierStokesBase::NUM_STATE   = 0;
 
@@ -366,12 +406,19 @@ void NavierStokesBase::define_workspace()
 #ifdef AMREX_PARTICLES
         amrex::Print() << "check level " << level << " " << Particles::ParticleFinestLevel() << std::endl;
         if (level == Particles::ParticleFinestLevel()) {
+#ifdef PARTICLE_PARALLEL
+            dibm::periodicity().define(geom);
+#endif
             if(!Particles::isInitial){
                 //particles
                 Particles::init_particle(gravity, geom.CellSizeArray()[0]);
             }
             //largra
             Particles::create_particles(geom, dmap, grids); // Class constructor
+#ifdef PARTICLE_PARALLEL
+            // Also check newly generated grids before their first IB update.
+            if (particle_stop_x) { checked_particle_x(geom, grids); }
+#endif
         }
 #endif
     }
@@ -534,6 +581,7 @@ NavierStokesBase::Initialize ()
     pp.query("steady_tol",steady_tol);
     pp.query("sum_interval",sum_interval);
     pp.query("gravity",gravity);
+    pp.query("poiseuille_force",poiseuille_force);
     //
     // Get run options.
     //
@@ -697,6 +745,17 @@ NavierStokesBase::Initialize ()
 
 #ifdef AMREX_PARTICLES
     Particles::Initialize();
+#ifdef PARTICLE_PARALLEL
+    particle_stop_x.reset();
+    std::string particle_input;
+    if (do_diffused_ib && ParmParse("particle").query("input", particle_input)) {
+        Real x;
+        if (ParmParse(particle_input).query("stop_x", x)) {
+            AMREX_ALWAYS_ASSERT_WITH_MESSAGE(std::isfinite(x), "stop_x must be finite");
+            particle_stop_x = x;
+        }
+    }
+#endif
 #endif
 
     initialized = true;
@@ -2359,6 +2418,23 @@ NavierStokesBase::manual_tags_placement (TagBoxArray&    tags,
 int
 NavierStokesBase::okToContinue ()
 {
+#if defined(AMREX_PARTICLES) && defined(PARTICLE_PARALLEL)
+   // Amr checks this between completed coarse steps. Particle state is
+   // replicated on all CFD ranks. A normal exit also shuts down the MPMD peer.
+   if (level == 0 && particle_stop_x) {
+       const int lev = Particles::ParticleFinestLevel();
+       if (parent->finestLevel() != lev) {
+           amrex::Abort("stop_x: missing finest particle level");
+       }
+       auto const& fine = parent->getLevel(lev);
+       const Real x = checked_particle_x(fine.Geom(), fine.boxArray());
+       if (x >= *particle_stop_x) {
+           amrex::Print() << "Reached particle stop_x=" << *particle_stop_x
+                          << " at x=" << x << ", step=" << parent->levelSteps(0) << '\n';
+           return false;
+       }
+   }
+#endif
    //
    // Check that dt is OK across AMR levels
    //
@@ -2591,8 +2667,16 @@ NavierStokesBase::post_init_state ()
 //
 void
 NavierStokesBase::post_regrid (int lbase,
-                               int /*new_finest*/)
+                               int new_finest)
 {
+#if defined(AMREX_PARTICLES) && defined(PARTICLE_PARALLEL)
+    // A lost particle level has no new workspace on which to run the box check.
+    if (level == 0 && particle_stop_x && new_finest < Particles::ParticleFinestLevel()) {
+        amrex::Abort("stop_x: regridding removed the finest particle level");
+    }
+#else
+    amrex::ignore_unused(new_finest);
+#endif
 #ifdef AMREX_PARTICLES
     if (NSPC && level == lbase)
     {
@@ -2901,6 +2985,9 @@ NavierStokesBase::restart (Amr&          papa,
 #ifdef AMREX_PARTICLES
     if(level == Particles::ParticleFinestLevel())
     {
+#ifdef PARTICLE_PARALLEL
+        dibm::periodicity().define(geom);
+#endif
         Particles::Restart(gravity, geom.CellSizeArray()[0],parent->levelSteps(0));
         ParallelDescriptor::Barrier();
     }

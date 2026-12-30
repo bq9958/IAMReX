@@ -118,9 +118,6 @@ NavierStokesBase::getForce (FArrayBox&       force,
    }
 
    if ( scomp==Xvel ){
-     //
-     // TODO: add some switch for user-supplied/problem-dependent forcing
-     //
      auto const& frc = force.array(scomp);
      auto const& aux = Aux.array(auxScomp);
      const Real grav = gravity;
@@ -140,6 +137,11 @@ NavierStokesBase::getForce (FArrayBox&       force,
      }
      else {
        force.setVal<RunOn::Gpu>(0.0, bx, Xvel, AMREX_SPACEDIM);
+     }
+     // getForce returns force per volume. Drive the entire channel, including
+     // the fictitious fluid inside the particle, without a second rigid-body load.
+     if (poiseuille_force != 0.0) {
+       force.setVal<RunOn::Gpu>(poiseuille_force, bx, Xvel, 1);
      }
    }
 

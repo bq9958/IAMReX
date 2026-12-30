@@ -42,6 +42,9 @@ Real nodal_phi_to_heavi(Real phi);
  */
 void nodal_phi_to_pvf(MultiFab& pvf, const MultiFab& phi_nodal);
 
+/// Conservative finest-level cell box used by the fused PVF kernels.
+Box particle_index_box(const RealVect& loc, Real R);
+
 /**
  * Compute delta function value for immersed boundary method.
  * @param xf Eulerian grid point coordinate

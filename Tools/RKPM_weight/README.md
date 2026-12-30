@@ -21,8 +21,8 @@ Both solver backends use batched array operations. Traditional RKPM assembles
 all polynomial bases and moment matrices in a batch and solves the independent
 10-by-10 systems with batched NumPy linear algebra. The ML backend performs
 coordinate preprocessing and Transolver inference in batches. In MPMD mode,
-the fixed stencil metadata is packed and validated once, then reused on every
-exchange; weights remain arrays throughout the solve and send path.
+the server validates the initial mapping once. It updates the stencil indices
+and weights on each exchange as the markers move.
 
 `batch_size` limits temporary memory without changing marker or stencil order.
 The default is intended as a balanced starting point. Reduce it when the Python
@@ -192,9 +192,10 @@ repeatedly scanning the full Eulerian bounding grid for every marker.
 
 ## MPMD Mode
 
-C++ still reads `rkpm_mappings.id/.lag` during initialization. The `.lag` file
-provides the fixed `i/j/k/Vcell/eps` stencil. The Python server receives marker
-positions from C++, computes 27 weights per marker and returns only the weights:
+C++ reads `rkpm_mappings.id/.lag` during initialization. The `.lag` file
+provides the initial stencil and the persistent `Vcell/eps` values. The Python
+server receives marker positions from C++ and sends back 27 weights and the
+matching 27 cell-index triples per marker.
 
 ```bash
 mpiexec -n 2 env IAMReX_MPMD=1 \
@@ -225,14 +226,16 @@ traditional RKPM backend satisfies the default `1e-6` tolerances, while the ML
 backend currently exceeds the first-moment tolerance and therefore reports a
 warning (or aborts when `check_action = abort`).
 
-## Current MPMD Protocol Limitation
+## Moving particles and periodic boundaries
 
-The protocol returns weights but not stencil `i/j/k` indices. A marker may move
-inside the center cell of its original stencil, but it cannot cross a cell
-boundary. The server aborts the MPI job if it detects such a crossing, preventing
-C++ from applying new weights to stale cell indices. Supporting continuously
-moving particles requires extending both the C++ and Python sides to transfer
-updated stencil indices.
+Use MPMD for moving RKPM markers. IAMReX and the offline generator read the
+periodic axes from `geometry.is_periodic`. Keep the fluid boundary conditions
+consistent with these flags. Rigid-body centres stay unwrapped in IAMReX.
+Marker positions are represented inside the periodic domain. Their 27 cell
+indices stay in a single local neighbourhood, including ghost cells across a
+periodic face. AMReX fills and sums those ghosts. Every support must have
+finest-level coverage and remain clear of nonperiodic walls. The file-only
+solver provides a static mapping between regenerations.
 
 ## Tests
 

@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from src import mapping
-from src.grid_index import containing_cell_indices
+from src.grid_index import containing_cell_indices, minimum_image_offsets
 from src.weight_solver import (
     DEFAULT_BATCH_SIZE,
     GridSpec,
@@ -108,8 +108,7 @@ def _first_float(params, key):
     return float(params[key].split()[0])
 
 
-def _body_center(inputs_path):
-    params = parse_inputs(inputs_path)
+def _body_center(params):
     return np.asarray([
         _first_float(params, "particle_inputs.x"),
         _first_float(params, "particle_inputs.y"),
@@ -160,7 +159,13 @@ def generate_from_geometry(args, grid, solver):
     # These modules load matplotlib, so import them only for offline generation.
     from src import SI_generated, error, visual
 
-    center = _body_center(args.inputs) if args.body_frame else None
+    params = parse_inputs(args.inputs)
+    periodic = [_parse_bool(value, "geometry.is_periodic")
+                for value in params.get("geometry.is_periodic", "0 0 0").split()]
+    if len(periodic) != 3:
+        raise ValueError("geometry.is_periodic requires exactly three entries")
+    periods = np.where(periodic, grid.prob_hi - grid.prob_lo, 0.0)
+    center = _body_center(params) if args.body_frame else None
     if center is not None:
         print(f"[inputs] center (particle_inputs) = {center.tolist()}")
 
@@ -182,12 +187,18 @@ def generate_from_geometry(args, grid, solver):
         center=center,
         angle=args.angle,
         axes=args.axes,
+        periodic=periodic,
     )
 
+    if center is None and any(periodic) and all("particle_inputs." + d in params for d in "xyz"):
+        # World-frame markers have already been translated. Use the configured
+        # centre only for the rigid-arm diagnostic below.
+        center = _body_center(params)
     if center is None:
-        center = (
-            lagrangian_points.min(axis=0) + lagrangian_points.max(axis=0)
-        ) / 2.0
+        cloud = lagrangian_points
+        if any(periodic):
+            cloud = cloud[0] + minimum_image_offsets(cloud - cloud[0], periods)
+        center = (cloud.min(axis=0) + cloud.max(axis=0)) / 2.0
         print(f"[inputs] center (bbox) = {center.tolist()}")
 
     # visual.visualize_results(
@@ -228,6 +239,7 @@ def generate_from_geometry(args, grid, solver):
         all_S_I,
         weights_by_marker,
         V_lag,
+        periods=periods,
     )
     _save_mapping(id_map, solved_lag, args.output_prefix)
 

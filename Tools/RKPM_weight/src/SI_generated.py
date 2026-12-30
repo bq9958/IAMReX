@@ -1,6 +1,6 @@
 import numpy as np
 from src import visual
-from src.grid_index import containing_cell_indices
+from src.grid_index import build_stencil_indices, minimum_image_offsets, wrap_periodic_positions
 
 # Read Lagrangian marker coordinates (xp, yp, zp) from a whitespace-delimited
 # point-cloud file. Lines beginning with # are comments.
@@ -46,8 +46,7 @@ def cylinder_area(radius, height):
 # index offset. The old int(sx/dx) truncation was ambiguous.
 #   1. Read prob_lo/prob_hi/n_cell/max_level and compute
 #      dx_finest = (prob_hi - prob_lo) / (n_cell * 2**max_level).
-#   2. Expand the point-cloud bounds by two finest cells and clamp the result to
-#      the computational domain.
+#   2. Wrap periodic marker coordinates and clip supports at physical walls only.
 #   3. Generate global cell centers as (index + 0.5) * dx + prob_lo. RKPM weights
 #      depend only on relative coordinates and are independent of the origin.
 #
@@ -56,7 +55,8 @@ def cylinder_area(radius, height):
 # Outputs include affected Eulerian points, transformed Lagrangian points,
 # nearest grid points, support parameters and all per-marker support domains.
 def generate_grid(
-    prob_lo, prob_hi, dx_finest, geometry_file=None, center=None, angle=0.0, *, axes=None
+    prob_lo, prob_hi, dx_finest, geometry_file=None, center=None, angle=0.0, *,
+    axes=None, periodic=(False, False, False)
 ):
 
     prob_lo = np.asarray(prob_lo, dtype=float)
@@ -75,7 +75,13 @@ def generate_grid(
 
     # Estimate missing semi-axes from the input cloud before applying --angle.
     if axes is None:
-        axes = np.ptp(lagrangian_points, axis=0) / 2.0
+        # A compact world-frame cloud may already straddle a periodic seam.
+        spans = np.ptp(lagrangian_points, axis=0)
+        if center is None and np.any(periodic):
+            periods = np.where(periodic, prob_hi - prob_lo, 0.0)
+            offsets = minimum_image_offsets(lagrangian_points - lagrangian_points[0], periods)
+            spans = np.minimum(spans, np.ptp(offsets, axis=0))
+        axes = spans / 2.0
         axis_source = "input point-cloud bounds"
     else:
         axes = np.asarray(axes, dtype=float)
@@ -99,7 +105,9 @@ def generate_grid(
         lagrangian_points = (lagrangian_points - pivot) @ Rz.T + pivot
     # visual.PointCloud(lagrangian_points)
 
-    # Bounding region: expand point-cloud extrema by two finest-grid cells.
+    # Fold only after applying the rigid transform. The input marker order and
+    # body-frame offsets are preserved through the minimum-image displacement.
+    lagrangian_points = wrap_periodic_positions(lagrangian_points, prob_lo, prob_hi, periodic)
     pmin = lagrangian_points.min(axis=0)
     pmax = lagrangian_points.max(axis=0)
     # The point cloud must remain inside the computational domain.
@@ -112,18 +120,6 @@ def generate_grid(
             "Check the --geometry coordinate system or use --body-frame to "
             "translate the point cloud into the domain."
         )
-    # Expand finest-grid global indices and clamp them to [0, n_fine-1].
-    min_ijk = containing_cell_indices(pmin, prob_lo, dx_finest)
-    max_ijk = containing_cell_indices(pmax, prob_lo, dx_finest)
-    i_lo, j_lo, k_lo = (int(value) - 2 for value in min_ijk)
-    i_hi, j_hi, k_hi = (int(value) + 2 for value in max_ijk)
-    i_lo, j_lo, k_lo = max(0, i_lo), max(0, j_lo), max(0, k_lo)
-    i_hi = min(int(n_fine[0]) - 1, i_hi)
-    j_hi = min(int(n_fine[1]) - 1, j_hi)
-    k_hi = min(int(n_fine[2]) - 1, k_hi)
-    print(f"[grid] finest index range: i[{i_lo},{i_hi}] j[{j_lo},{j_hi}] k[{k_lo},{k_hi}] "
-          f"-> cells ({i_hi-i_lo+1}, {j_hi-j_lo+1}, {k_hi-k_lo+1})")
-
     cell_volume = float(np.prod(dx_finest))
 
     # Estimate marker area and thickness.
@@ -133,34 +129,20 @@ def generate_grid(
     V_lag = area * thickness
     print(f"Vl: {V_lag}, area:{area}, frac: {V_lag / cell_volume}")
 
-    # Find each marker's containing global cell.
-    indices_ijk = containing_cell_indices(
-        lagrangian_points, prob_lo, dx_finest
-    )
-    nearest_grid_points = prob_lo + (indices_ijk + 0.5) * dx_finest
-
     # Compute support-domain scales.
     delta_I = np.full(Ne, dx + (1 / 1000) * dx)
     eta_I = np.full(Ne, dy + (1 / 1000) * dy)
     theta_I = np.full(Ne, dz + (1 / 1000) * dz)
 
-    # Construct every 3x3x3 support by broadcasting integer offsets. This is
-    # equivalent to searching the Eulerian point cloud around each marker, but
-    # scales as O(27*Nmarkers) instead of O(Ngrid*Nmarkers).
-    offset_grid = np.stack(
-        np.meshgrid(
-            np.arange(-1, 2),
-            np.arange(-1, 2),
-            np.arange(-1, 2),
-            indexing="ij",
-        ),
-        axis=-1,
-    ).reshape(-1, 3)
-    support_indices = indices_ijk[:, None, :] + offset_grid[None, :, :]
+    # Match the moving MPMD stencil. A ghost cell across a periodic seam must
+    # remain adjacent to its marker for the RKPM moment equations.
+    support_indices = build_stencil_indices(lagrangian_points, prob_lo, dx_finest)
     valid_support = np.all(
-        (support_indices >= 0) & (support_indices < n_fine), axis=2
+        np.asarray(periodic, dtype=bool) | ((support_indices >= 0) & (support_indices < n_fine)),
+        axis=2,
     )
     support_points = prob_lo + (support_indices + 0.5) * dx_finest
+    nearest_grid_points = support_points[:, 13, :]
 
     all_S_I = [
         np.column_stack(
@@ -176,5 +158,6 @@ def generate_grid(
     # every cell in the point-cloud bounding box.
     affected_indices = np.unique(support_indices[valid_support], axis=0)
     eulerian_points = prob_lo + (affected_indices + 0.5) * dx_finest
+    print(f"[grid] finest support bounds {affected_indices.min(axis=0)} .. {affected_indices.max(axis=0)}")
 
     return eulerian_points, Ne, lagrangian_points, nearest_grid_points, delta_I, eta_I, theta_I, all_S_I, V_lag

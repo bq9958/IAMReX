@@ -148,6 +148,25 @@ void NavierStokes::prob_initData ()
                                   domain, dx, problo, probhi, IC);
         }
 
+#if (AMREX_SPACEDIM == 3)
+        else if (106 == probtype)
+        {
+            // Plane Poiseuille flow between the z walls. The other components
+            // of S_new and the pressure have already been zeroed above.
+            const int k_lo = domain.smallEnd(2);
+            const Real dz_over_h = dx[2] / (probhi[2] - problo[2]);
+            const Real u_max = ub;
+            const Real rho = IC.density;
+            auto const vel = S_new.array(mfi, Xvel);
+            auto const scal = S_new.array(mfi, Density);
+            amrex::ParallelFor(vbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+            {
+                const Real eta = (k - k_lo + Real(0.5)) * dz_over_h;
+                vel(i,j,k,0) = Real(4) * u_max * eta * (Real(1) - eta);
+                scal(i,j,k,0) = rho;
+            });
+        }
+#endif
         else if ( 105 == probtype )
         {
             // Plane Couette flow: x is streamwise, y is the velocity-gradient

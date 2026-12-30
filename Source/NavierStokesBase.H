@@ -994,6 +994,7 @@ public:
     static int          radius_grow;
     static int          verbose;
     static amrex::Real  gravity;
+    static amrex::Real  poiseuille_force; // streamwise force per unit volume
     static int          NUM_SCALARS;      // number of non-velocity components
     static int          NUM_STATE;        // total number of state variables
 #ifdef AMREX_USE_EB

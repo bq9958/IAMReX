@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from .grid_index import minimum_image_offsets
+
 
 def test_function(x, y):
     """Return ``sin(pi*x)*cos(pi*y)`` for scalar or array coordinates."""
@@ -125,6 +127,8 @@ def compute_conservation_check(
     all_S_I,
     all_modified_w,
     V_lag,
+    *,
+    periods=(0.0, 0.0, 0.0),
 ):
     """Check force and moment/torque conservation simultaneously."""
     center = np.asarray(center, dtype=float)
@@ -137,7 +141,7 @@ def compute_conservation_check(
     )
     valid = euler_indices >= 0
 
-    rel_pos = lagrangian_points - center
+    rel_pos = minimum_image_offsets(lagrangian_points - center, periods)
     omega = np.array([0.7, -0.3, 0.5])
     constant_force = np.array([1.0, 0.8, 1.2])
     lagrangian_forces = constant_force + np.cross(omega, rel_pos)
@@ -166,10 +170,8 @@ def compute_conservation_check(
     affected_volumes = grid_volumes[affected, None]
 
     total_force_euler = np.sum(affected_forces * affected_volumes, axis=0)
-    total_torque_euler = np.sum(
-        np.cross(affected_points - center, affected_forces) * affected_volumes,
-        axis=0,
-    )
+    arms = minimum_image_offsets(affected_points - center, periods)
+    total_torque_euler = np.sum(np.cross(arms, affected_forces) * affected_volumes, axis=0)
     print(f"Eulerian Total Force: {total_force_euler}")
     print(f"Eulerian Total Torque: {total_torque_euler}")
 

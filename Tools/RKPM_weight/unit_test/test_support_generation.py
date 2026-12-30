@@ -13,10 +13,32 @@ from unittest.mock import patch
 import numpy as np
 
 from src import SI_generated
-from src.grid_index import containing_cell_indices
+from src.grid_index import build_stencil_indices, containing_cell_indices, minimum_image_offsets
 
 
 class SupportGenerationTests(unittest.TestCase):
+    def test_periodic_corner_keeps_local_ghost_stencil(self):
+        lo = np.array([-2.0, 0.25, 1.0])
+        hi = np.array([0.0, 1.25, 2.0])
+        dx = np.array([0.125, 0.125, 0.0625])
+        # Wrap x and z only. Include the upper endpoint and multiple windings.
+        raw = np.array([[0., 0.5, -1.01], [-4.01, 0.75, 3.01], [-1.99, 0.3, 1.5]])
+        with tempfile.TemporaryDirectory() as directory:
+            geometry = Path(directory) / "markers.txt"
+            np.savetxt(geometry, raw)
+            out = SI_generated.generate_grid(
+                lo, hi, dx, geometry_file=geometry, axes=(0.1, 0.1, 0.1), periodic=(1, 0, 1)
+            )
+        points, supports = out[2], out[7]
+        np.testing.assert_allclose(points, [[-2., 0.5, 1.99], [-0.01, 0.75, 1.01], [-1.99, 0.3, 1.5]])
+        np.testing.assert_allclose(minimum_image_offsets(points - raw, [2., 0., 1.]), 0., atol=1e-15)
+        expected = build_stencil_indices(points, lo, dx)
+        # The wall clips only the third support. The first two retain -1 and N.
+        self.assertEqual([len(s) for s in supports], [27, 27, 18])
+        for cells, support in zip(expected, supports):
+            np.testing.assert_array_equal(containing_cell_indices(support[:, :3], lo, dx),
+                                          cells[cells[:, 1] >= 0])
+
     def test_generated_supports_are_complete_and_use_expected_cells(self):
         prob_lo = np.asarray([0.2, -0.4, 1.0])
         dx = np.asarray([0.1, 0.2, 0.25])
